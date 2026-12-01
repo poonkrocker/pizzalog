@@ -3,6 +3,7 @@ import { todayLocalDateString } from '@pizzalog/cost-engine';
 import { createInitialDemoWorkspace, normalizeWorkspace, type LocaleCode, type ToolsWorkspaceState } from './demoData';
 import { App } from './App';
 import { CommercialPlansModal } from './CommercialPlansModal';
+import { ToolsBillingAdminPanel } from './ToolsBillingAdminPanel';
 import { AUTH_I18N } from './i18n';
 
 const AUTH_LOCALE_KEY = 'pizzalog_tools_locale';
@@ -383,6 +384,10 @@ export function ToolsAuthGate() {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPlans, setShowPlans] = useState(false);
+  const [isBillingAdmin, setIsBillingAdmin] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('admin') === 'billing';
+  });
 
   const aText = AUTH_I18N[authLocale] ?? AUTH_I18N['es-AR'];
   const selectAuthLocale = (next: LocaleCode) => {
@@ -621,6 +626,23 @@ export function ToolsAuthGate() {
     setAccount(guestAccount);
     setWorkspace(demoWs);
     setWorkspaceUpdatedAt(null);
+  }
+
+  if (isBillingAdmin) {
+    return (
+      <ToolsBillingAdminPanel
+        onExit={() => {
+          setIsBillingAdmin(false);
+          try {
+            const u = new URL(window.location.href);
+            u.searchParams.delete('admin');
+            window.history.replaceState({}, '', u.toString());
+          } catch {
+            // ignore
+          }
+        }}
+      />
+    );
   }
 
   if (loading) {

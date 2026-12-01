@@ -1,8 +1,15 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { parseToolsJsonResponse, toolsFetch } from './ToolsAuthGate';
 
 declare global {
   interface Window {
     __PIZZALOG_TOOLS_CONFIG__?: {
+      paddleClientToken?: string;
+      paddleEnvironment?: 'production' | 'sandbox';
+      paddleMonthlyPriceId?: string;
+      paddleYearlyPriceId?: string;
+      paddleMonthlyUrl?: string;
+      paddleYearlyUrl?: string;
       lemonSqueezyMonthlyUrl?: string;
       lemonSqueezyYearlyUrl?: string;
       mercadoPagoMonthlyUrl?: string;
@@ -10,7 +17,42 @@ declare global {
       whatsappPhone?: string;
       supportEmail?: string;
     };
+    Paddle?: {
+      Environment?: { set: (env: 'sandbox' | 'production') => void };
+      Initialize: (opts: { token: string }) => void;
+      Checkout: {
+        open: (opts: {
+          items: Array<{ priceId: string; quantity: number }>;
+          customer?: { email: string };
+          customData?: Record<string, string>;
+          settings?: { displayMode?: 'overlay'; locale?: string };
+        }) => void;
+      };
+    };
   }
+}
+
+interface CheckoutPublicConfig {
+  paddle?: {
+    enabled?: boolean;
+    environment?: 'production' | 'sandbox';
+    client_token?: string;
+    monthly_price_id?: string;
+    yearly_price_id?: string;
+    monthly_checkout_url?: string;
+    yearly_checkout_url?: string;
+  };
+  mercadopago?: {
+    enabled?: boolean;
+    monthly_url?: string;
+    yearly_url?: string;
+    monthly_plan_id?: string;
+    yearly_plan_id?: string;
+  };
+  support?: {
+    whatsapp_phone?: string;
+    support_email?: string;
+  };
 }
 
 interface CommercialPlansModalProps {
@@ -18,14 +60,57 @@ interface CommercialPlansModalProps {
   userEmail?: string;
 }
 
+let paddleScriptPromise: Promise<void> | null = null;
+let initializedPaddleToken = '';
+
+function loadPaddleV2Script(): Promise<void> {
+  if (typeof window === 'undefined') return Promise.resolve();
+  if (window.Paddle) return Promise.resolve();
+  if (paddleScriptPromise) return paddleScriptPromise;
+
+  paddleScriptPromise = new Promise<void>((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://cdn.paddle.com/paddle/v2/paddle.js';
+    script.async = true;
+    script.onload = () => resolve();
+    script.onerror = () => {
+      paddleScriptPromise = null;
+      reject(new Error('No se pudo cargar Paddle Checkout'));
+    };
+    document.head.appendChild(script);
+  });
+  return paddleScriptPromise;
+}
+
 export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModalProps) {
   const [activeTab, setActiveTab] = useState<'plans' | 'faq' | 'terms'>('plans');
   const [billingCycle, setBillingCycle] = useState<'monthly' | 'yearly'>('yearly');
   const [currencyView, setCurrencyView] = useState<'USD' | 'ARS'>('USD');
+  const [buyerEmail, setBuyerEmail] = useState<string>(userEmail || '');
+  const [remoteConfig, setRemoteConfig] = useState<CheckoutPublicConfig | null>(null);
+  const [checkoutError, setCheckoutError] = useState<string>('');
+  const [openingPaddle, setOpeningPaddle] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    toolsFetch('/billing/checkout-config')
+      .then((res) => parseToolsJsonResponse<{ ok?: boolean; data?: CheckoutPublicConfig }>(res))
+      .then((payload) => {
+        if (!cancelled && payload?.ok && payload.data) {
+          setRemoteConfig(payload.data);
+        }
+      })
+      .catch(() => {
+        // Fallback silencioso a configuración estática
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const customConfig = typeof window !== 'undefined' ? window.__PIZZALOG_TOOLS_CONFIG__ : undefined;
 
-  // Precios base
+  // Precios base (sin cambios comerciales)
   const monthlyPriceUsd = 19;
   const yearlyPriceUsd = 190; // Equivale a ~15.83 USD/mes (2 meses gratis)
   const exchangeRateArs = 1250; // Tipo de cambio de referencia
@@ -41,21 +126,86 @@ export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModa
     ? (currencyView === 'USD' ? '$15.80 USD/mes' : `$${Math.round(yearlyPriceArs / 12).toLocaleString('es-AR')} ARS/mes`)
     : (currencyView === 'USD' ? '$19.00 USD/mes' : `$${monthlyPriceArs.toLocaleString('es-AR')} ARS/mes`);
 
-  // Enlaces de pago / checkout configurables o por defecto
-  const defaultLsUrl = `https://pizzalog.lemonsqueezy.com/checkout/buy/tools-${billingCycle}`;
-  const customLsUrl = billingCycle === 'yearly' ? customConfig?.lemonSqueezyYearlyUrl : customConfig?.lemonSqueezyMonthlyUrl;
-  const lemonSqueezyBase = customLsUrl || defaultLsUrl;
-  const lemonSqueezyUrl = userEmail
-    ? `${lemonSqueezyBase}${lemonSqueezyBase.includes('?') ? '&' : '?'}checkout[email]=${encodeURIComponent(userEmail)}`
-    : lemonSqueezyBase;
+  const cleanEmail = buyerEmail.trim().toLowerCase();
 
+  // Configuración efectiva de Paddle (Servidor -> window.__PIZZALOG_TOOLS_CONFIG__ -> fallback)
+  const paddleEnabled = remoteConfig?.paddle?.enabled ?? true;
+  const paddleEnvironment = remoteConfig?.paddle?.environment ?? customConfig?.paddleEnvironment ?? 'production';
+  const paddleClientToken = (remoteConfig?.paddle?.client_token || customConfig?.paddleClientToken || '').trim();
+  const paddlePriceId = (
+    billingCycle === 'yearly'
+      ? (remoteConfig?.paddle?.yearly_price_id || customConfig?.paddleYearlyPriceId || '')
+      : (remoteConfig?.paddle?.monthly_price_id || customConfig?.paddleMonthlyPriceId || '')
+  ).trim();
+  const paddleDirectBase = (
+    billingCycle === 'yearly'
+      ? (remoteConfig?.paddle?.yearly_checkout_url || customConfig?.paddleYearlyUrl || '')
+      : (remoteConfig?.paddle?.monthly_checkout_url || customConfig?.paddleMonthlyUrl || '')
+  ).trim();
+
+  const canUsePaddleOverlay = paddleClientToken !== '' && paddlePriceId !== '';
+
+  const buildPaddleDirectUrl = () => {
+    const base = paddleDirectBase || `https://pay.paddle.io/pizzalog-tools-${billingCycle}`;
+    if (!cleanEmail) return base;
+    const sep = base.includes('?') ? '&' : '?';
+    return `${base}${sep}customer_email=${encodeURIComponent(cleanEmail)}`;
+  };
+
+  const handlePaddleCheckout = async () => {
+    setCheckoutError('');
+    if (canUsePaddleOverlay) {
+      setOpeningPaddle(true);
+      try {
+        await loadPaddleV2Script();
+        if (!window.Paddle) {
+          throw new Error('Paddle.js no disponible');
+        }
+        if (initializedPaddleToken !== `${paddleEnvironment}:${paddleClientToken}`) {
+          if (paddleEnvironment === 'sandbox' && window.Paddle.Environment) {
+            window.Paddle.Environment.set('sandbox');
+          }
+          window.Paddle.Initialize({ token: paddleClientToken });
+          initializedPaddleToken = `${paddleEnvironment}:${paddleClientToken}`;
+        }
+        window.Paddle.Checkout.open({
+          items: [{ priceId: paddlePriceId, quantity: 1 }],
+          ...(cleanEmail ? { customer: { email: cleanEmail } } : {}),
+          customData: {
+            ...(cleanEmail ? { tools_email: cleanEmail } : {}),
+            plan: billingCycle,
+            source: 'pizzalog-tools',
+          },
+          settings: { displayMode: 'overlay', locale: 'es' },
+        });
+      } catch (err) {
+        if (paddleDirectBase) {
+          window.open(buildPaddleDirectUrl(), '_blank', 'noopener,noreferrer');
+        } else {
+          setCheckoutError(err instanceof Error ? err.message : 'No se pudo iniciar el checkout internacional de Paddle.');
+        }
+      } finally {
+        setOpeningPaddle(false);
+      }
+      return;
+    }
+
+    window.open(buildPaddleDirectUrl(), '_blank', 'noopener,noreferrer');
+  };
+
+  // Configuración efectiva de Mercado Pago
+  const mpEnabled = remoteConfig?.mercadopago?.enabled ?? true;
   const defaultMpUrl = `https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_plan_id=tools-${billingCycle}`;
+  const remoteMpUrl = billingCycle === 'yearly' ? remoteConfig?.mercadopago?.yearly_url : remoteConfig?.mercadopago?.monthly_url;
   const customMpUrl = billingCycle === 'yearly' ? customConfig?.mercadoPagoYearlyUrl : customConfig?.mercadoPagoMonthlyUrl;
-  const mercadoPagoUrl = customMpUrl || defaultMpUrl;
+  const mercadoPagoBase = (remoteMpUrl || customMpUrl || defaultMpUrl).trim();
+  const mercadoPagoUrl = cleanEmail
+    ? `${mercadoPagoBase}${mercadoPagoBase.includes('?') ? '&' : '?'}external_reference=${encodeURIComponent(`tools:${billingCycle}:${cleanEmail}`)}`
+    : mercadoPagoBase;
 
-  const whatsappPhone = customConfig?.whatsappPhone || '5491100000000';
-  const whatsappUrl = `https://wa.me/${whatsappPhone.replace(/[^0-9]/g, '')}?text=${encodeURIComponent(`Hola! Quisiera consultar sobre la suscripción a Pizzalog Tools (Plan ${billingCycle === 'yearly' ? 'Anual' : 'Mensual'}). Mi email es ${userEmail || ''}`)}`;
-  const supportEmail = customConfig?.supportEmail || 'soporte@pizzalog.net';
+  const whatsappPhone = remoteConfig?.support?.whatsapp_phone || customConfig?.whatsappPhone || '5491100000000';
+  const whatsappUrl = `https://wa.me/${whatsappPhone.replace(/[^0-9]/g, '')}?text=${encodeURIComponent(`Hola! Quisiera consultar sobre la suscripción a Pizzalog Tools (Plan ${billingCycle === 'yearly' ? 'Anual' : 'Mensual'}). Mi email es ${cleanEmail}`)}`;
+  const supportEmail = remoteConfig?.support?.support_email || customConfig?.supportEmail || 'soporte@pizzalog.net';
 
   return (
     <div className="modal-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-labelledby="plans-modal-title">
@@ -147,7 +297,6 @@ export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModa
 
             {/* Tarjetas de Plan */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 18, marginBottom: 20 }}>
-              {/* Tarjeta Plan Único / Seleccionado */}
               <div style={{ border: '2px solid var(--brand)', borderRadius: 12, padding: 22, background: 'var(--surface)', position: 'relative', boxShadow: '0 8px 24px rgba(0,0,0,0.06)' }}>
                 <div style={{ position: 'absolute', top: -11, right: 20, background: 'var(--brand)', color: '#fff', fontSize: '0.72rem', fontWeight: 800, padding: '3px 10px', borderRadius: 20, textTransform: 'uppercase' }}>
                   Acceso Completo
@@ -168,7 +317,7 @@ export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModa
                   </div>
                 </div>
 
-                <ul style={{ margin: '0 0 24px', paddingLeft: 20, fontSize: '0.88rem', lineHeight: 1.7 }}>
+                <ul style={{ margin: '0 0 18px', paddingLeft: 20, fontSize: '0.88rem', lineHeight: 1.7 }}>
                   <li><strong>Cost Engine Ilimitado:</strong> Fichas técnicas, mermas, densidades y fórmulas panaderas.</li>
                   <li><strong>Importador Inteligente:</strong> Carga de archivos XLSX/CSV hasta 20 MB y 10.000 filas.</li>
                   <li><strong>Actualizador de Precios de Proveedores:</strong> Carga de listas de precios con detección de columnas y alias automáticos.</li>
@@ -179,26 +328,50 @@ export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModa
                   <li><strong>Respaldo Offline Completo (.json):</strong> Tus recetas y fórmulas son 100% de tu propiedad.</li>
                 </ul>
 
+                {/* Email de activación para vincular compra -> webhook */}
+                <label style={{ display: 'block', marginBottom: 12 }}>
+                  <span style={{ display: 'block', fontSize: '0.78rem', fontWeight: 700, color: 'var(--muted)', marginBottom: 4 }}>
+                    Email donde activaremos tu cuenta de Pizzalog Tools:
+                  </span>
+                  <input
+                    type="email"
+                    placeholder="tu-email@ejemplo.com"
+                    value={buyerEmail}
+                    onChange={(e) => setBuyerEmail(e.target.value)}
+                    style={{ width: '100%', padding: '9px 11px', borderRadius: 8, border: '1px solid var(--line)', fontSize: '0.88rem' }}
+                  />
+                </label>
+
+                {checkoutError && (
+                  <div className="alert-banner" style={{ marginBottom: 10, fontSize: '0.82rem' }}>
+                    {checkoutError}
+                  </div>
+                )}
+
                 {/* Botones de acción directa */}
                 <div style={{ display: 'grid', gap: 10 }}>
-                  <a
-                    href={lemonSqueezyUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="btn btn--primary"
-                    style={{ justifyContent: 'center', padding: '12px', fontSize: '0.94rem' }}
-                  >
-                    💳 Pagar Internacional (LemonSqueezy)
-                  </a>
-                  <a
-                    href={mercadoPagoUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="btn btn--ocre"
-                    style={{ justifyContent: 'center', padding: '12px', fontSize: '0.94rem' }}
-                  >
-                    🇦🇷 Pagar en Argentina (Mercado Pago)
-                  </a>
+                  {paddleEnabled && (
+                    <button
+                      type="button"
+                      onClick={handlePaddleCheckout}
+                      disabled={openingPaddle}
+                      className="btn btn--primary"
+                      style={{ justifyContent: 'center', padding: '12px', fontSize: '0.94rem', width: '100%' }}
+                    >
+                      {openingPaddle ? 'Abriendo checkout seguro...' : '💳 Pagar Internacional (Paddle · USD)'}
+                    </button>
+                  )}
+                  {mpEnabled && (
+                    <a
+                      href={mercadoPagoUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn btn--ocre"
+                      style={{ justifyContent: 'center', padding: '12px', fontSize: '0.94rem' }}
+                    >
+                      🇦🇷 Pagar en Argentina (Mercado Pago)
+                    </a>
+                  )}
                 </div>
               </div>
 
@@ -207,7 +380,7 @@ export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModa
                 <div style={{ border: '1px solid var(--line)', borderRadius: 10, padding: 18, background: 'var(--surface-alt)' }}>
                   <h5 style={{ margin: '0 0 8px', fontSize: '0.96rem' }}>⚡ Alta Automática Inmediata</h5>
                   <p style={{ margin: 0, fontSize: '0.84rem', color: 'var(--muted)', lineHeight: 1.5 }}>
-                    Apenas completes el pago a través de LemonSqueezy o Mercado Pago, nuestro webhook da de alta tu cuenta y te envía automáticamente un email con el enlace para definir tu contraseña y empezar a operar en segundos.
+                    Apenas completes el pago a través de Paddle (compras internacionales) o Mercado Pago (compras nacionales), nuestro webhook da de alta tu cuenta y te envía automáticamente un email con el enlace para definir tu contraseña y empezar a operar en segundos.
                   </p>
                 </div>
 
@@ -266,21 +439,21 @@ export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModa
             <div style={{ border: '1px solid var(--line)', borderRadius: 8, padding: '14px 16px', background: 'var(--surface)' }}>
               <h5 style={{ margin: '0 0 6px', fontSize: '0.95rem' }}>¿Cómo funciona el actualizador de precios de proveedores?</h5>
               <p style={{ margin: 0, fontSize: '0.86rem', color: 'var(--muted)', lineHeight: 1.5 }}>
-                Subís el PDF/Excel o lista de precios que te manda tu distribuidor (lácteos, harinas, fiambres) y el sistema reconoce los artículos mediante coincidencia inteligente de texto. Te muestra las variaciones porcentuales (ej. «Muzzarella +12%») y actualiza el costo de todas tus pizzas de manera instantánea.
+                Subís el archivo Excel o CSV que te manda tu distribuidor (lácteos, harinas, fiambres) y el sistema reconoce los artículos mediante coincidencia inteligente de texto. Te muestra las variaciones porcentuales (ej. «Muzzarella +12%») y actualiza el costo de todas tus pizzas de manera instantánea.
               </p>
             </div>
 
             <div style={{ border: '1px solid var(--line)', borderRadius: 8, padding: '14px 16px', background: 'var(--surface)' }}>
               <h5 style={{ margin: '0 0 6px', fontSize: '0.95rem' }}>¿Mis datos y recetas están seguros? ¿Quién tiene acceso?</h5>
               <p style={{ margin: 0, fontSize: '0.86rem', color: 'var(--muted)', lineHeight: 1.5 }}>
-                Tus recetas son el secreto industrial de tu negocio. Están protegidas con aislamiento estricto por cuenta, bases de datos cifradas y autenticación segura con tokens JWT. Además, en cualquier momento podés descargar una copia de seguridad completa en formato JSON o un reporte en Excel.
+                Tus recetas son el secreto industrial de tu negocio. Están protegidas con aislamiento estricto por cuenta, bases de datos seguras y autenticación con tokens JWT. Además, en cualquier momento podés descargar una copia de seguridad completa en formato JSON o un reporte en Excel.
               </p>
             </div>
 
             <div style={{ border: '1px solid var(--line)', borderRadius: 8, padding: '14px 16px', background: 'var(--surface)' }}>
               <h5 style={{ margin: '0 0 6px', fontSize: '0.95rem' }}>¿Cómo cancelo mi suscripción si decido no continuar?</h5>
               <p style={{ margin: 0, fontSize: '0.86rem', color: 'var(--muted)', lineHeight: 1.5 }}>
-                Podés cancelar tu suscripción con un solo clic directamente desde el enlace que recibís en cada factura de LemonSqueezy o en el panel de suscripciones de Mercado Pago, o avisándonos a soporte@pizzalog.net. No hay ningún tipo de penalidad ni permanencia obligatoria.
+                Podés cancelar tu suscripción con un solo clic directamente desde el portal de cliente en cada factura de Paddle o en el panel de suscripciones de Mercado Pago, o avisándonos a {supportEmail}. No hay ningún tipo de penalidad ni permanencia obligatoria.
               </p>
             </div>
           </div>

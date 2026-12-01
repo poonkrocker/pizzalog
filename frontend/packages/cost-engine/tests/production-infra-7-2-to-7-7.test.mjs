@@ -91,7 +91,7 @@ test('Bloque 7 (Tareas 7.2 a 7.7): CORS/API, logs sin secretos, rendimiento masi
       assert.ok(pathMatch, `Línea de ruta inválida: ${line}`);
       const routePath = pathMatch[1];
       if (!publicToolsAuthRoutes.has(routePath)) {
-        if (routePath === '/tools/admin/accounts') {
+        if (routePath.startsWith('/tools/admin/')) {
           assert.match(line, /\[\$auth,\s*\$admin\]/, `${routePath} debe exigir admin de plataforma`);
         } else {
           assert.match(line, /\[\$toolsAuth\]/, `${routePath} debe exigir middleware [$toolsAuth]`);
