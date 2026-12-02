@@ -18,20 +18,31 @@ declare global {
   }
 }
 
+type BillingCycle = 'monthly' | 'quarterly' | 'yearly';
+
 interface CheckoutPublicConfig {
   environment: 'staging' | 'production';
+  is_sandbox_mode?: boolean;
   product_name: string;
-  billing_interval: 'monthly';
+  yearly_enabled?: boolean;
+  quarterly_enabled?: boolean;
+  quarterly_label?: string;
+  guarantee_days?: number;
   paddle: {
     checkout_ready: boolean;
+    checkout_mode?: 'overlay' | 'payment_link';
     paddle_environment: 'sandbox' | 'production';
     currency: 'USD';
     monthly_price: string;
+    yearly_price?: string | null;
+    quarterly_price?: string | null;
   };
   mercadopago: {
     checkout_ready: boolean;
     currency: 'ARS';
     monthly_price: number | null;
+    yearly_price?: number | null;
+    quarterly_price?: number | null;
   };
   support?: {
     whatsapp_phone?: string;
@@ -44,6 +55,7 @@ interface CheckoutSessionResponse {
   environment: 'staging' | 'production';
   paddle_environment?: 'sandbox' | 'production';
   provider: 'paddle' | 'mercadopago';
+  checkout_mode?: 'overlay' | 'payment_link';
   client_token?: string;
   price_id?: string;
   checkout_url?: string;
@@ -84,6 +96,7 @@ function isValidBuyerEmail(email: string): boolean {
 
 export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModalProps) {
   const [activeTab, setActiveTab] = useState<'plans' | 'faq' | 'terms'>('plans');
+  const [selectedCycle, setSelectedCycle] = useState<BillingCycle>('monthly');
   const [buyerEmail, setBuyerEmail] = useState<string>(userEmail || '');
   const [configLoading, setConfigLoading] = useState<boolean>(true);
   const [remoteConfig, setRemoteConfig] = useState<CheckoutPublicConfig | null>(null);
@@ -118,16 +131,41 @@ export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModa
   const cleanEmail = buyerEmail.trim().toLowerCase();
   const emailValid = isValidBuyerEmail(cleanEmail);
 
-  const paddleReady = Boolean(remoteConfig?.paddle?.checkout_ready);
-  const paddlePriceUsd = remoteConfig?.paddle?.monthly_price || '18.99';
+  const yearlyEnabled = Boolean(remoteConfig?.yearly_enabled);
+  const quarterlyEnabled = Boolean(remoteConfig?.quarterly_enabled);
+  const quarterlyLabel = remoteConfig?.quarterly_label || 'Promo 3 Meses';
+  const guaranteeDays = remoteConfig?.guarantee_days ?? 7;
 
-  const mpReady = Boolean(remoteConfig?.mercadopago?.checkout_ready);
-  const mpPriceArs = remoteConfig?.mercadopago?.monthly_price ?? null;
+  const effectiveCycle: BillingCycle =
+    (selectedCycle === 'yearly' && !yearlyEnabled) || (selectedCycle === 'quarterly' && !quarterlyEnabled)
+      ? 'monthly'
+      : selectedCycle;
+
+  const cycleUnitLabel =
+    effectiveCycle === 'yearly' ? '/ año' : effectiveCycle === 'quarterly' ? '/ 3 meses' : '/ mes';
+
+  const paddleBaseReady = Boolean(remoteConfig?.paddle?.checkout_ready);
+  const paddlePriceUsd =
+    effectiveCycle === 'yearly'
+      ? remoteConfig?.paddle?.yearly_price ?? null
+      : effectiveCycle === 'quarterly'
+        ? remoteConfig?.paddle?.quarterly_price ?? null
+        : remoteConfig?.paddle?.monthly_price || '18.99';
+  const paddleCycleReady = paddleBaseReady && paddlePriceUsd !== null;
+
+  const mpBaseReady = Boolean(remoteConfig?.mercadopago?.checkout_ready);
+  const mpPriceArs =
+    effectiveCycle === 'yearly'
+      ? remoteConfig?.mercadopago?.yearly_price ?? null
+      : effectiveCycle === 'quarterly'
+        ? remoteConfig?.mercadopago?.quarterly_price ?? null
+        : remoteConfig?.mercadopago?.monthly_price ?? null;
+  const mpCycleReady = mpBaseReady && mpPriceArs !== null;
 
   const whatsappPhone = remoteConfig?.support?.whatsapp_phone || '5491100000000';
   const supportEmail = remoteConfig?.support?.support_email || 'soporte@pizzalog.net';
   const whatsappUrl = `https://wa.me/${whatsappPhone.replace(/[^0-9]/g, '')}?text=${encodeURIComponent(
-    `Hola! Quisiera consultar sobre la suscripción mensual a Pizzalog Tools.${cleanEmail ? ` Mi email es ${cleanEmail}` : ''}`
+    `Hola! Quisiera consultar sobre la suscripción a Pizzalog Tools.${cleanEmail ? ` Mi email es ${cleanEmail}` : ''}`
   )}`;
 
   const handleStartCheckout = async (provider: 'paddle' | 'mercadopago') => {
@@ -142,7 +180,7 @@ export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModa
       const res = await toolsFetch('/billing/checkout-session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider, email: cleanEmail }),
+        body: JSON.stringify({ provider, cycle: effectiveCycle, email: cleanEmail }),
       });
       const payload = await parseToolsJsonResponse<{ ok?: boolean; data?: CheckoutSessionResponse; error?: string }>(res);
       if (!res.ok || !payload?.ok || !payload.data) {
@@ -152,6 +190,10 @@ export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModa
       const session = payload.data;
 
       if (provider === 'paddle') {
+        if (session.checkout_mode === 'payment_link' && session.checkout_url) {
+          window.open(session.checkout_url, '_blank', 'noopener,noreferrer');
+          return;
+        }
         if (!session.client_token || !session.price_id) {
           throw new Error('Configuración de checkout internacional incompleta');
         }
@@ -193,26 +235,43 @@ export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModa
   return (
     <div className="modal-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-labelledby="plans-modal-title">
       <div className="modal-panel" style={{ maxWidth: 900 }} onClick={(e) => e.stopPropagation()}>
+        {remoteConfig?.is_sandbox_mode && (
+          <div
+            style={{
+              marginBottom: 10,
+              padding: '8px 12px',
+              borderRadius: 8,
+              background: '#1e3a8a',
+              color: '#fff',
+              fontSize: '0.78rem',
+              fontWeight: 800,
+              letterSpacing: '0.04em',
+            }}
+          >
+            🧪 MODO PRUEBAS (SANDBOX ACTIVO) — Los pagos realizados aquí son de prueba y no realizan cargos reales.
+          </div>
+        )}
+
         <div className="modal-header">
           <div>
             <span style={{ fontSize: '0.8rem', fontWeight: 800, color: 'var(--brand)', textTransform: 'uppercase', letterSpacing: '0.08em' }}>
               Pizzalog Tools · Restaurant Profit Kit
             </span>
-            <h3 id="plans-modal-title" style={{ margin: '4px 0 0' }}>Suscripción Mensual — Acceso Completo</h3>
+            <h3 id="plans-modal-title" style={{ margin: '4px 0 0' }}>Suscripción — Acceso Completo</h3>
           </div>
           <button type="button" className="btn btn--secondary" onClick={onClose} aria-label="Cerrar modal de planes">
             ✕
           </button>
         </div>
 
-        <div style={{ display: 'flex', gap: 8, margin: '12px 0 16px', borderBottom: '1px solid var(--line)', paddingBottom: 8 }}>
+        <div style={{ display: 'flex', gap: 8, margin: '12px 0 16px', borderBottom: '1px solid var(--line)', paddingBottom: 8, flexWrap: 'wrap' }}>
           <button
             type="button"
             className={`btn ${activeTab === 'plans' ? 'btn--primary' : 'btn--secondary'}`}
             style={{ fontSize: '0.84rem', padding: '6px 14px' }}
             onClick={() => setActiveTab('plans')}
           >
-            💳 Suscripción Mensual
+            💳 Planes y Suscripción
           </button>
           <button
             type="button"
@@ -228,12 +287,46 @@ export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModa
             style={{ fontSize: '0.84rem', padding: '6px 14px' }}
             onClick={() => setActiveTab('terms')}
           >
-            🛡️ Términos & Garantía 7 Días
+            🛡️ Términos & Garantía {guaranteeDays > 0 ? `${guaranteeDays} Días` : ''}
           </button>
         </div>
 
         {activeTab === 'plans' && (
           <>
+            {(quarterlyEnabled || yearlyEnabled) && (
+              <div style={{ display: 'flex', gap: 8, marginBottom: 14, flexWrap: 'wrap', alignItems: 'center' }}>
+                <span style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--muted)' }}>Modalidad:</span>
+                <button
+                  type="button"
+                  className={`btn ${effectiveCycle === 'monthly' ? 'btn--primary' : 'btn--secondary'}`}
+                  style={{ fontSize: '0.82rem', padding: '6px 12px' }}
+                  onClick={() => setSelectedCycle('monthly')}
+                >
+                  Mensual
+                </button>
+                {quarterlyEnabled && (
+                  <button
+                    type="button"
+                    className={`btn ${effectiveCycle === 'quarterly' ? 'btn--primary' : 'btn--secondary'}`}
+                    style={{ fontSize: '0.82rem', padding: '6px 12px' }}
+                    onClick={() => setSelectedCycle('quarterly')}
+                  >
+                    🔥 {quarterlyLabel}
+                  </button>
+                )}
+                {yearlyEnabled && (
+                  <button
+                    type="button"
+                    className={`btn ${effectiveCycle === 'yearly' ? 'btn--primary' : 'btn--secondary'}`}
+                    style={{ fontSize: '0.82rem', padding: '6px 12px' }}
+                    onClick={() => setSelectedCycle('yearly')}
+                  >
+                    Anual
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* Paso obligatorio: Email del comprador antes de habilitar botones de pago */}
             <div style={{ marginBottom: 16, padding: '14px 16px', borderRadius: 10, background: 'var(--surface-alt)', border: '1px solid var(--line)' }}>
               <label style={{ display: 'block' }}>
@@ -265,20 +358,34 @@ export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModa
 
             {/* Dos tarjetas claramente separadas: Internacional (USD) vs Argentina (ARS) */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))', gap: 18, marginBottom: 18 }}>
-              {/* Tarjeta 1: Checkout Internacional (Paddle USD 18.99/mes) */}
+              {/* Tarjeta 1: Checkout Internacional (Paddle USD) */}
               <div style={{ border: '2px solid var(--brand)', borderRadius: 12, padding: 22, background: 'var(--surface)', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
                 <div>
                   <div style={{ fontSize: '0.74rem', fontWeight: 800, color: 'var(--brand)', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
                     🌍 Internacional · Exterior
                   </div>
-                  <h4 style={{ margin: '4px 0 6px', fontSize: '1.22rem' }}>Pizzalog Tools Monthly</h4>
+                  <h4 style={{ margin: '4px 0 6px', fontSize: '1.22rem' }}>
+                    {effectiveCycle === 'yearly'
+                      ? 'Pizzalog Tools Yearly'
+                      : effectiveCycle === 'quarterly'
+                        ? quarterlyLabel
+                        : 'Pizzalog Tools Monthly'}
+                  </h4>
                   <div style={{ margin: '12px 0 14px' }}>
-                    <div style={{ fontSize: '2.05rem', fontWeight: 800, color: 'var(--ink)', lineHeight: 1 }}>
-                      USD {paddlePriceUsd} <span style={{ fontSize: '0.95rem', fontWeight: 600, color: 'var(--muted)' }}>/ mes</span>
-                    </div>
-                    <div style={{ fontSize: '0.82rem', color: 'var(--muted)', marginTop: 4 }}>
-                      Cobro mensual recurrente en dólares vía Paddle (Tarjeta internacional, PayPal, Apple Pay)
-                    </div>
+                    {paddlePriceUsd !== null ? (
+                      <>
+                        <div style={{ fontSize: '2.05rem', fontWeight: 800, color: 'var(--ink)', lineHeight: 1 }}>
+                          USD {paddlePriceUsd} <span style={{ fontSize: '0.95rem', fontWeight: 600, color: 'var(--muted)' }}>{cycleUnitLabel}</span>
+                        </div>
+                        <div style={{ fontSize: '0.82rem', color: 'var(--muted)', marginTop: 4 }}>
+                          Cobro seguro en dólares vía Paddle (Tarjeta internacional, PayPal, Apple Pay)
+                        </div>
+                      </>
+                    ) : (
+                      <div style={{ fontSize: '1rem', color: 'var(--muted)' }}>
+                        Modalidad disponible únicamente en ciclo mensual para pagos internacionales.
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -286,7 +393,7 @@ export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModa
                   <div style={{ padding: '10px 12px', borderRadius: 8, background: 'var(--surface-alt)', fontSize: '0.84rem', textAlign: 'center', color: 'var(--muted)' }}>
                     Verificando disponibilidad…
                   </div>
-                ) : paddleReady ? (
+                ) : paddleCycleReady && paddlePriceUsd !== null ? (
                   <button
                     type="button"
                     onClick={() => handleStartCheckout('paddle')}
@@ -298,7 +405,7 @@ export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModa
                       ? 'Abriendo checkout seguro…'
                       : !emailValid
                         ? 'Ingresá tu email arriba para habilitar'
-                        : `💳 Suscribirme por USD ${paddlePriceUsd}/mes (Paddle)`}
+                        : `💳 Suscribirme por USD ${paddlePriceUsd} ${cycleUnitLabel} (Paddle)`}
                   </button>
                 ) : (
                   <div style={{ padding: '12px', borderRadius: 8, background: 'var(--surface-alt)', border: '1px dashed var(--line)', textAlign: 'center', fontSize: '0.84rem', color: 'var(--muted)' }}>
@@ -313,21 +420,27 @@ export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModa
                   <div style={{ fontSize: '0.74rem', fontWeight: 800, color: 'var(--ocre, #c97a2b)', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
                     🇦🇷 Argentina · Pago Local
                   </div>
-                  <h4 style={{ margin: '4px 0 6px', fontSize: '1.22rem' }}>Pizzalog Tools Mensual</h4>
+                  <h4 style={{ margin: '4px 0 6px', fontSize: '1.22rem' }}>
+                    {effectiveCycle === 'yearly'
+                      ? 'Pizzalog Tools Anual'
+                      : effectiveCycle === 'quarterly'
+                        ? quarterlyLabel
+                        : 'Pizzalog Tools Mensual'}
+                  </h4>
                   <div style={{ margin: '12px 0 14px' }}>
-                    {mpReady && mpPriceArs !== null ? (
+                    {mpCycleReady && mpPriceArs !== null ? (
                       <>
                         <div style={{ fontSize: '2.05rem', fontWeight: 800, color: 'var(--ink)', lineHeight: 1 }}>
-                          ${mpPriceArs.toLocaleString('es-AR')} ARS <span style={{ fontSize: '0.95rem', fontWeight: 600, color: 'var(--muted)' }}>/ mes</span>
+                          ${mpPriceArs.toLocaleString('es-AR')} ARS <span style={{ fontSize: '0.95rem', fontWeight: 600, color: 'var(--muted)' }}>{cycleUnitLabel}</span>
                         </div>
                         <div style={{ fontSize: '0.82rem', color: 'var(--muted)', marginTop: 4 }}>
-                          Suscripción mensual en pesos argentinos vía Mercado Pago
+                          Suscripción en pesos argentinos vía Mercado Pago
                         </div>
                       </>
                     ) : (
                       <>
                         <div style={{ fontSize: '1.35rem', fontWeight: 800, color: 'var(--ink)', lineHeight: 1.2 }}>
-                          Plan Mensual en ARS
+                          Suscripción Local en ARS
                         </div>
                         <div style={{ fontSize: '0.82rem', color: 'var(--muted)', marginTop: 4 }}>
                           Suscripción local mediante Mercado Pago o transferencia bancaria
@@ -341,7 +454,7 @@ export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModa
                   <div style={{ padding: '10px 12px', borderRadius: 8, background: 'var(--surface-alt)', fontSize: '0.84rem', textAlign: 'center', color: 'var(--muted)' }}>
                     Verificando disponibilidad…
                   </div>
-                ) : mpReady && mpPriceArs !== null ? (
+                ) : mpCycleReady && mpPriceArs !== null ? (
                   <button
                     type="button"
                     onClick={() => handleStartCheckout('mercadopago')}
@@ -353,7 +466,7 @@ export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModa
                       ? 'Abriendo Mercado Pago…'
                       : !emailValid
                         ? 'Ingresá tu email arriba para habilitar'
-                        : `🇦🇷 Suscribirme por $${mpPriceArs.toLocaleString('es-AR')} ARS/mes`}
+                        : `🇦🇷 Suscribirme por $${mpPriceArs.toLocaleString('es-AR')} ARS ${cycleUnitLabel}`}
                   </button>
                 ) : (
                   <div style={{ padding: '12px', borderRadius: 8, background: 'var(--surface-alt)', border: '1px dashed var(--line)', textAlign: 'center', fontSize: '0.84rem', color: 'var(--muted)' }}>
@@ -366,7 +479,7 @@ export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModa
             {/* Funcionalidades incluidas + Soporte */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 16 }}>
               <div style={{ border: '1px solid var(--line)', borderRadius: 10, padding: 18, background: 'var(--surface)' }}>
-                <h5 style={{ margin: '0 0 8px', fontSize: '0.96rem' }}>¿Qué incluye tu suscripción mensual?</h5>
+                <h5 style={{ margin: '0 0 8px', fontSize: '0.96rem' }}>¿Qué incluye tu suscripción?</h5>
                 <ul style={{ margin: 0, paddingLeft: 18, fontSize: '0.84rem', lineHeight: 1.65 }}>
                   <li><strong>Cost Engine Ilimitado:</strong> Fichas técnicas, mermas, densidades y fórmulas panaderas.</li>
                   <li><strong>Importador Inteligente:</strong> Planillas XLSX/CSV hasta 20 MB y listas de proveedores.</li>
@@ -376,9 +489,11 @@ export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModa
               </div>
 
               <div style={{ border: '1px solid var(--line)', borderRadius: 10, padding: 18, background: '#fdf8f4', borderLeft: '4px solid var(--ocre)' }}>
-                <h5 style={{ margin: '0 0 8px', fontSize: '0.96rem' }}>🛡️ Garantía 7 Días & Soporte Humano</h5>
+                <h5 style={{ margin: '0 0 8px', fontSize: '0.96rem' }}>
+                  🛡️ {guaranteeDays > 0 ? `Garantía ${guaranteeDays} Días & ` : ''}Soporte Humano
+                </h5>
                 <p style={{ margin: '0 0 10px', fontSize: '0.83rem', color: 'var(--muted)', lineHeight: 1.5 }}>
-                  Sin permanencia: cancelás cuando quieras conservando el acceso hasta fin del mes abonado. ¿Consultas comerciales o pago por transferencia?
+                  Sin permanencia: cancelás cuando quieras conservando el acceso hasta fin del período abonado. ¿Consultas comerciales o pago por transferencia?
                 </p>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <a href={`mailto:${supportEmail}?subject=Consulta%20Pizzalog%20Tools`} className="btn btn--secondary" style={{ fontSize: '0.8rem', padding: '6px 10px' }}>
@@ -418,16 +533,18 @@ export function CommercialPlansModal({ onClose, userEmail }: CommercialPlansModa
 
         {activeTab === 'terms' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14, margin: '14px 0 20px', maxHeight: 420, overflowY: 'auto', paddingRight: 8, fontSize: '0.86rem', color: 'var(--ink)', lineHeight: 1.6 }}>
+            {guaranteeDays > 0 && (
+              <div style={{ border: '1px solid var(--line)', borderRadius: 8, padding: 16, background: 'var(--surface)' }}>
+                <h5 style={{ margin: '0 0 8px', fontSize: '1rem' }}>Garantía Incondicional de Satisfacción ({guaranteeDays} Días)</h5>
+                <p style={{ margin: 0, color: 'var(--muted)' }}>
+                  Si dentro de los primeros {guaranteeDays} días posteriores a tu alta inicial considerás que la herramienta no se adapta a tu restaurante, escribinos a <strong>{supportEmail}</strong> y gestionamos el reembolso del 100%.
+                </p>
+              </div>
+            )}
             <div style={{ border: '1px solid var(--line)', borderRadius: 8, padding: 16, background: 'var(--surface)' }}>
-              <h5 style={{ margin: '0 0 8px', fontSize: '1rem' }}>Garantía Incondicional de Satisfacción (7 Días)</h5>
+              <h5 style={{ margin: '0 0 8px', fontSize: '1rem' }}>Renovación y Baja sin Penalidad</h5>
               <p style={{ margin: 0, color: 'var(--muted)' }}>
-                Si dentro de los primeros 7 días posteriores a tu alta inicial considerás que la herramienta no se adapta a tu restaurante, escribinos a <strong>{supportEmail}</strong> y gestionamos el reembolso del 100%.
-              </p>
-            </div>
-            <div style={{ border: '1px solid var(--line)', borderRadius: 8, padding: 16, background: 'var(--surface)' }}>
-              <h5 style={{ margin: '0 0 8px', fontSize: '1rem' }}>Renovación Mensual y Baja sin Penalidad</h5>
-              <p style={{ margin: 0, color: 'var(--muted)' }}>
-                La suscripción es mensual y puede cancelarse en cualquier momento. Al cancelar no se realizan nuevos cargos y tu acceso permanece vigente hasta finalizar el ciclo pago en curso.
+                La suscripción puede cancelarse en cualquier momento. Al cancelar no se realizan nuevos cargos y tu acceso permanece vigente hasta finalizar el ciclo pago en curso.
               </p>
             </div>
           </div>

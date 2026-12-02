@@ -88,8 +88,10 @@ $router->post('/tools/sync/unlink-app', [ToolsSyncController::class, 'unlinkApp'
 $router->post('/tools/sync/preview', [ToolsSyncController::class, 'preview'], [$toolsAuth]);
 $router->post('/tools/sync/apply', [ToolsSyncController::class, 'apply'], [$toolsAuth]);
 $router->post('/tools/admin/accounts', [ToolsAdminController::class, 'createAccount'], [$auth, $admin]);
+$router->post('/tools/admin/accounts/update', [ToolsAdminController::class, 'updateAccount'], [$auth, $admin]);
 $router->get('/tools/admin/billing/config', [ToolsAdminController::class, 'getBillingConfig'], [$auth, $admin]);
 $router->post('/tools/admin/billing/config', [ToolsAdminController::class, 'saveBillingConfig'], [$auth, $admin]);
+$router->post('/tools/admin/billing/mode', [ToolsAdminController::class, 'setBillingMode'], [$auth, $admin]);
 $router->post('/tools/admin/billing/migrate', [ToolsAdminController::class, 'migrateBillingSchema'], [$auth, $admin]);
 $router->get('/tools/admin/billing/overview', [ToolsAdminController::class, 'billingOverview'], [$auth, $admin]);
 $router->post('/tools/admin/billing/test-webhook', [ToolsAdminController::class, 'testWebhook'], [$auth, $admin]);

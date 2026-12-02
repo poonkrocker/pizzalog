@@ -9,13 +9,73 @@ use Pizzalog\Services\Mailer;
 
 class BillingWebhookController
 {
-    public const MONTHLY_PRICE_USD = '18.99';
+    public const DEFAULT_MONTHLY_PRICE_USD = '18.99';
     public const PAST_DUE_GRACE_DAYS = 3;
     public const SIGNATURE_TOLERANCE_SEC = 300;
+    private const MODE_STORAGE_ENV = 'production';
+    private const MODE_STORAGE_KEY = '__active_billing_mode';
 
     /**
-     * Inspecciona sin modificar nada si las tablas y columnas requeridas por la Migración 037
-     * están presentes en la base de datos actual. Evita errores 500 cuando falta correr la migración.
+     * Cifra un secreto con AES-256-GCM usando una clave derivada del JWT secret del servidor.
+     * Jamás almacena secretos en texto plano en la base de datos.
+     */
+    public static function encryptSecret(string $plainText): string
+    {
+        $trimmed = trim($plainText);
+        if ($trimmed === '') {
+            return '';
+        }
+        $key = self::deriveVaultKey();
+        $iv = random_bytes(12);
+        $tag = '';
+        $cipher = openssl_encrypt($trimmed, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, '', 16);
+        if ($cipher === false || strlen($tag) !== 16) {
+            throw new \RuntimeException('No se pudo cifrar el secreto de facturación');
+        }
+        return 'enc:v1:' . base64_encode($iv . $tag . $cipher);
+    }
+
+    public static function decryptSecret(string $stored): string
+    {
+        $trimmed = trim($stored);
+        if ($trimmed === '') {
+            return '';
+        }
+        if (!str_starts_with($trimmed, 'enc:v1:')) {
+            return '';
+        }
+        $raw = base64_decode(substr($trimmed, 7), true);
+        if ($raw === false || strlen($raw) < 29) {
+            return '';
+        }
+        $iv = substr($raw, 0, 12);
+        $tag = substr($raw, 12, 16);
+        $cipher = substr($raw, 28);
+        $plain = openssl_decrypt($cipher, 'aes-256-gcm', self::deriveVaultKey(), OPENSSL_RAW_DATA, $iv, $tag);
+        return is_string($plain) ? $plain : '';
+    }
+
+    public static function maskSecretPreview(string $secret): string
+    {
+        $s = trim($secret);
+        if ($s === '') {
+            return '';
+        }
+        if (strlen($s) <= 10) {
+            return '••••••••';
+        }
+        return substr($s, 0, 5) . '••••••••' . substr($s, -4);
+    }
+
+    private static function deriveVaultKey(): string
+    {
+        $jwtCfg = (array) Config::get('jwt', []);
+        $rawSecret = (string) (getenv('PIZZALOG_JWT_SECRET') ?: ($jwtCfg['secret'] ?? 'pizzalog-default-test-vault-key-only'));
+        return hash('sha256', $rawSecret . '|pizzalog-tools-billing-vault-v1', true);
+    }
+
+    /**
+     * Inspecciona sin modificar nada si las tablas y columnas requeridas por la Migración 037 están presentes.
      *
      * @return array{ready: bool, missing: string[]}
      */
@@ -55,7 +115,6 @@ class BillingWebhookController
             }
         }
 
-        // Verificar en MySQL/MariaDB que la PK de tools_billing_settings incluya (environment, setting_key)
         if ($driver !== 'sqlite' && !in_array('tabla:tools_billing_settings', $missing, true)) {
             try {
                 $pkRows = $pdo->query("SHOW INDEX FROM `tools_billing_settings` WHERE Key_name = 'PRIMARY'")->fetchAll(\PDO::FETCH_ASSOC);
@@ -75,8 +134,7 @@ class BillingWebhookController
 
     /**
      * Migración explícita e idempotente compatible con MySQL 8.0+, MariaDB 10.x y SQLite.
-     * Solo se invoca por acción explícita de administrador (POST /tools/admin/billing/migrate), CLI o tests;
-     * NUNCA se ejecuta implícitamente en tráfico público ni webhooks.
+     * Solo se invoca desde acción explícita de administrador (POST /tools/admin/billing/migrate), CLI o suites de prueba.
      *
      * @return array{applied: string[], status: array{ready: bool, missing: string[]}}
      */
@@ -146,7 +204,6 @@ class BillingWebhookController
             return ['applied' => $applied, 'status' => self::inspectSchemaStatus($pdo)];
         }
 
-        // 1. Asegurar tablas base de Tools si aún no fueron creadas en esta instalación MySQL/MariaDB
         $pdo->exec("CREATE TABLE IF NOT EXISTS tools_accounts (
             id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
             email VARCHAR(190) NOT NULL,
@@ -192,7 +249,6 @@ class BillingWebhookController
             PRIMARY KEY (email_hash, ip_hash)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 
-        // 2. Crear tablas de facturación 037 si no existen
         $pdo->exec("CREATE TABLE IF NOT EXISTS tools_billing_settings (
             environment   ENUM('production', 'staging') NOT NULL DEFAULT 'production',
             setting_key   VARCHAR(96) NOT NULL,
@@ -255,7 +311,6 @@ class BillingWebhookController
             KEY idx_bwe_env_status (environment, processing_status, received_at)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 
-        // Helper compatible con MySQL 8.0 y MariaDB (sin sintaxis exclusiva ADD COLUMN IF NOT EXISTS)
         $getCols = static function (string $table) use ($pdo): array {
             $rows = $pdo->query("SHOW COLUMNS FROM `{$table}`")->fetchAll(\PDO::FETCH_ASSOC);
             $map = [];
@@ -273,7 +328,6 @@ class BillingWebhookController
             return $byKey;
         };
 
-        // 3. Actualizar columnas e índices de tools_accounts
         $accCols = $getCols('tools_accounts');
         if (isset($accCols['password_hash']) && strtoupper((string) ($accCols['password_hash']['Null'] ?? 'YES')) === 'NO') {
             $pdo->exec('ALTER TABLE `tools_accounts` MODIFY COLUMN `password_hash` VARCHAR(255) NULL');
@@ -303,22 +357,17 @@ class BillingWebhookController
             $applied[] = 'add_uq_tools_accounts_email_env';
         }
 
-        // 4. Actualizar tools_billing_settings si provenía de esquema anterior sin columna environment en PRIMARY KEY
         $bsCols = $getCols('tools_billing_settings');
         if (!isset($bsCols['environment'])) {
             $pdo->exec("ALTER TABLE `tools_billing_settings` ADD COLUMN `environment` ENUM('production', 'staging') NOT NULL DEFAULT 'production' FIRST");
             $applied[] = 'tools_billing_settings.environment';
         }
-        // Limpiar cualquier clave secreta histórica que nunca debe residir en BD
-        $pdo->exec("DELETE FROM `tools_billing_settings` WHERE `setting_key` IN ('paddle_webhook_secret','paddle_api_key','mercadopago_access_token','mercadopago_webhook_secret','lemonsqueezy_webhook_secret')");
-
         $bsIdx = $getIndexes('tools_billing_settings');
         if (!isset($bsIdx['PRIMARY']) || count($bsIdx['PRIMARY']) < 2) {
             $pdo->exec('ALTER TABLE `tools_billing_settings` DROP PRIMARY KEY, ADD PRIMARY KEY (`environment`, `setting_key`)');
             $applied[] = 'tools_billing_settings.PRIMARY(environment,setting_key)';
         }
 
-        // 5. Actualizar tools_subscriptions si provenía de esquema anterior
         $subCols = $getCols('tools_subscriptions');
         foreach ([
             'environment' => "ALTER TABLE `tools_subscriptions` ADD COLUMN `environment` ENUM('production', 'staging') NOT NULL DEFAULT 'production' AFTER `tools_account_id`",
@@ -343,7 +392,6 @@ class BillingWebhookController
             $applied[] = 'drop_uq_provider_sub';
         }
 
-        // 6. Actualizar billing_webhook_events si provenía de esquema anterior
         $evCols = $getCols('billing_webhook_events');
         foreach ([
             'environment' => "ALTER TABLE `billing_webhook_events` ADD COLUMN `environment` ENUM('production', 'staging') NOT NULL DEFAULT 'production' AFTER `id`",
@@ -377,10 +425,11 @@ class BillingWebhookController
     }
 
     /**
-     * Resuelve el entorno real ('staging' | 'production') exclusivamente del lado del servidor.
-     * Jamás confía en parámetros enviados por el navegador.
+     * Resuelve el entorno físico del host ('staging' | 'production') o el modo operativo elegido por el administrador en el panel.
+     * Un host físico de staging/localhost jamás puede operar en 'production'.
+     * En el servidor principal, el administrador puede alternar entre 'staging' (Modo Pruebas / Sandbox aislado) y 'production' (Cobros Reales).
      */
-    public static function resolveServerEnvironment(?array $serverVars = null): string
+    public static function resolveServerEnvironment(?array $serverVars = null, ?\PDO $pdo = null): string
     {
         $srv = $serverVars ?? $_SERVER;
         $toolsCfg = (array) Config::get('tools', []);
@@ -402,25 +451,48 @@ class BillingWebhookController
             return 'staging';
         }
 
+        // Consultar si el administrador activó explícitamente el Modo Pruebas (Sandbox) desde el panel
+        if ($pdo !== null) {
+            try {
+                $stmt = $pdo->prepare('SELECT setting_value FROM tools_billing_settings WHERE environment = ? AND setting_key = ? LIMIT 1');
+                $stmt->execute([self::MODE_STORAGE_ENV, self::MODE_STORAGE_KEY]);
+                $savedMode = strtolower(trim((string) ($stmt->fetchColumn() ?: '')));
+                if (in_array($savedMode, ['staging', 'production'], true)) {
+                    return $savedMode;
+                }
+            } catch (\Throwable $e) {
+                // Ignorar si aún no existe la tabla
+            }
+        }
+
         return 'production';
     }
 
+    public static function setActiveBillingMode(\PDO $pdo, string $mode): string
+    {
+        $normalized = ($mode === 'staging') ? 'staging' : 'production';
+        $driver = (string) $pdo->getAttribute(\PDO::ATTR_DRIVER_NAME);
+        if ($driver === 'sqlite') {
+            $pdo->prepare(
+                "INSERT INTO tools_billing_settings (environment, setting_key, setting_value, updated_at)
+                 VALUES (?, ?, ?, datetime('now'))
+                 ON CONFLICT(environment, setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = datetime('now')"
+            )->execute([self::MODE_STORAGE_ENV, self::MODE_STORAGE_KEY, $normalized]);
+        } else {
+            $pdo->prepare(
+                'INSERT INTO tools_billing_settings (environment, setting_key, setting_value)
+                 VALUES (?, ?, ?)
+                 ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)'
+            )->execute([self::MODE_STORAGE_ENV, self::MODE_STORAGE_KEY, $normalized]);
+        }
+        return self::resolveServerEnvironment(null, $pdo);
+    }
+
     /**
-     * Obtiene los secretos privados del servidor y verifica que no se mezclen claves Sandbox/Test con Live/Producción.
-     *
-     * @return array{
-     *   paddle_api_key: string,
-     *   paddle_webhook_secret: string,
-     *   paddle_secret_env_valid: bool,
-     *   paddle_secret_env_error: ?string,
-     *   mercadopago_access_token: string,
-     *   mercadopago_webhook_secret: string,
-     *   mp_secret_env_valid: bool,
-     *   mp_secret_env_error: ?string,
-     *   lemonsqueezy_webhook_secret: string
-     * }
+     * Obtiene los secretos del entorno indicado combinando bóveda cifrada del panel (AES-256-GCM)
+     * con fallback a variables privadas del servidor, validando siempre coherencia Sandbox vs Live.
      */
-    public static function getPrivateSecrets(string $env): array
+    public static function getPrivateSecrets(string $env, ?\PDO $pdo = null): array
     {
         $paddleCfg = (array) Config::get('paddle', []);
         $mpCfg = (array) Config::get('mercadopago', []);
@@ -432,15 +504,60 @@ class BillingWebhookController
         $mpWebhookSecret = trim((string) (getenv('MP_WEBHOOK_SECRET') ?: ($mpCfg['webhook_secret'] ?? '')));
         $lsSecret = trim((string) (getenv('LEMONSQUEEZY_WEBHOOK_SECRET') ?: ($lsCfg['webhook_secret'] ?? '')));
 
+        $sources = [
+            'paddle_api_key' => $paddleApiKey !== '' ? 'server_env' : 'none',
+            'paddle_webhook_secret' => $paddleWebhookSecret !== '' ? 'server_env' : 'none',
+            'mercadopago_access_token' => $mpAccessToken !== '' ? 'server_env' : 'none',
+            'mercadopago_webhook_secret' => $mpWebhookSecret !== '' ? 'server_env' : 'none',
+        ];
+
+        if ($pdo !== null) {
+            try {
+                $stmt = $pdo->prepare(
+                    "SELECT setting_key, setting_value
+                       FROM tools_billing_settings
+                      WHERE environment = ?
+                        AND setting_key IN ('enc_paddle_api_key','enc_paddle_webhook_secret','enc_mp_access_token','enc_mp_webhook_secret')"
+                );
+                $stmt->execute([$env]);
+                foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                    $dec = self::decryptSecret((string) ($row['setting_value'] ?? ''));
+                    if ($dec === '') {
+                        continue;
+                    }
+                    switch ((string) $row['setting_key']) {
+                        case 'enc_paddle_api_key':
+                            $paddleApiKey = $dec;
+                            $sources['paddle_api_key'] = 'panel_encrypted';
+                            break;
+                        case 'enc_paddle_webhook_secret':
+                            $paddleWebhookSecret = $dec;
+                            $sources['paddle_webhook_secret'] = 'panel_encrypted';
+                            break;
+                        case 'enc_mp_access_token':
+                            $mpAccessToken = $dec;
+                            $sources['mercadopago_access_token'] = 'panel_encrypted';
+                            break;
+                        case 'enc_mp_webhook_secret':
+                            $mpWebhookSecret = $dec;
+                            $sources['mercadopago_webhook_secret'] = 'panel_encrypted';
+                            break;
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Ignorar si la tabla aún no fue migrada
+            }
+        }
+
         $paddleEnvValid = true;
         $paddleEnvError = null;
         if ($paddleApiKey !== '') {
             if ($env === 'production' && (str_starts_with($paddleApiKey, 'pdl_sdbx_') || str_starts_with($paddleApiKey, 'test_'))) {
                 $paddleEnvValid = false;
-                $paddleEnvError = 'PADDLE_API_KEY de Sandbox detectada en entorno de producción';
+                $paddleEnvError = 'Paddle API Key de Sandbox detectada mientras el modo activo es PRODUCCIÓN';
             } elseif ($env === 'staging' && (str_starts_with($paddleApiKey, 'pdl_live_') || str_starts_with($paddleApiKey, 'live_'))) {
                 $paddleEnvValid = false;
-                $paddleEnvError = 'PADDLE_API_KEY de Producción (Live) detectada en entorno de staging';
+                $paddleEnvError = 'Paddle API Key Live detectada mientras el modo activo es PRUEBAS (SANDBOX)';
             }
         }
 
@@ -449,7 +566,7 @@ class BillingWebhookController
         if ($mpAccessToken !== '') {
             if ($env === 'production' && str_starts_with($mpAccessToken, 'TEST-')) {
                 $mpEnvValid = false;
-                $mpEnvError = 'MP_ACCESS_TOKEN de prueba (TEST-) detectado en entorno de producción';
+                $mpEnvError = 'Access Token de prueba (TEST-) detectado mientras el modo activo es PRODUCCIÓN';
             }
         }
 
@@ -463,6 +580,7 @@ class BillingWebhookController
             'mp_secret_env_valid' => $mpEnvValid,
             'mp_secret_env_error' => $mpEnvError,
             'lemonsqueezy_webhook_secret' => $lsSecret,
+            'sources' => $sources,
         ];
     }
 
@@ -482,29 +600,49 @@ class BillingWebhookController
     }
 
     /**
-     * Lee únicamente la configuración pública NO secreta del entorno indicado ('staging' | 'production').
+     * Lee toda la configuración pública del entorno indicado ('staging' | 'production').
      */
     public static function getBillingSettings(?\PDO $pdo = null, ?string $env = null): array
     {
         $pdo = $pdo ?? Database::pdo();
-        $env = $env ?? self::resolveServerEnvironment();
+        $env = $env ?? self::resolveServerEnvironment(null, $pdo);
         $toolsCfg = (array) Config::get('tools', []);
 
         $defaultToolsUrl = $env === 'staging'
-            ? trim((string) ($toolsCfg['staging_url'] ?? 'https://tools-staging.pizzalog.net'), '/')
+            ? trim((string) ($toolsCfg['staging_url'] ?? ($toolsCfg['url'] ?? 'https://tools.pizzalog.net')), '/')
             : trim((string) ($toolsCfg['url'] ?? 'https://tools.pizzalog.net'), '/');
 
         $defaults = [
             'paddle_enabled' => '0',
+            'paddle_checkout_mode' => 'overlay', // 'overlay' | 'payment_link'
             'paddle_client_token' => '',
+            'paddle_monthly_price_usd' => self::DEFAULT_MONTHLY_PRICE_USD,
             'paddle_monthly_price_id' => '',
+            'paddle_monthly_checkout_url' => '',
+            'paddle_yearly_price_usd' => '',
+            'paddle_yearly_price_id' => '',
+            'paddle_yearly_checkout_url' => '',
+            'paddle_quarterly_price_usd' => '',
+            'paddle_quarterly_price_id' => '',
+            'paddle_quarterly_checkout_url' => '',
             'paddle_external_validated_at' => '',
 
             'mercadopago_enabled' => '0',
+            'mercadopago_monthly_price_ars' => '',
             'mercadopago_monthly_url' => '',
             'mercadopago_monthly_plan_id' => '',
-            'mercadopago_monthly_price_ars' => '',
+            'mercadopago_yearly_price_ars' => '',
+            'mercadopago_yearly_url' => '',
+            'mercadopago_yearly_plan_id' => '',
+            'mercadopago_quarterly_price_ars' => '',
+            'mercadopago_quarterly_url' => '',
+            'mercadopago_quarterly_plan_id' => '',
             'mercadopago_external_validated_at' => '',
+
+            'yearly_plan_enabled' => '0',
+            'quarterly_promo_enabled' => '0',
+            'quarterly_promo_label' => 'Promo Lanzamiento 3 Meses',
+            'guarantee_days' => '7',
 
             'tools_public_url' => $defaultToolsUrl,
             'whatsapp_phone' => (string) ($toolsCfg['whatsapp_phone'] ?? '5491100000000'),
@@ -522,18 +660,78 @@ class BillingWebhookController
                 }
             }
         } catch (\Throwable $e) {
-            // Si aún no se ejecutó la Migración 037, devolver defaults seguros (checkout_ready = false) sin lanzar HTTP 500
+            // Si aún no se ejecutó la Migración 037, devolver defaults seguros sin lanzar HTTP 500
         }
 
-        if ($defaults['mercadopago_monthly_plan_id'] === '' && $defaults['mercadopago_monthly_url'] !== '') {
-            $defaults['mercadopago_monthly_plan_id'] = self::extractMercadoPagoPlanId($defaults['mercadopago_monthly_url']);
-        }
-        if ($defaults['mercadopago_monthly_url'] === '' && $defaults['mercadopago_monthly_plan_id'] !== '') {
-            $defaults['mercadopago_monthly_url'] = 'https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_plan_id='
-                . rawurlencode($defaults['mercadopago_monthly_plan_id']);
+        foreach (['monthly', 'yearly', 'quarterly'] as $cycle) {
+            $idKey = "mercadopago_{$cycle}_plan_id";
+            $urlKey = "mercadopago_{$cycle}_url";
+            if ($defaults[$idKey] === '' && $defaults[$urlKey] !== '') {
+                $defaults[$idKey] = self::extractMercadoPagoPlanId($defaults[$urlKey]);
+            }
+            if ($defaults[$urlKey] === '' && $defaults[$idKey] !== '') {
+                $defaults[$urlKey] = 'https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_plan_id='
+                    . rawurlencode($defaults[$idKey]);
+            }
         }
 
         return $defaults;
+    }
+
+    /**
+     * Construye el mapa estricto de IDs de precio/plan permitidos en el entorno actual -> ciclo ('monthly' | 'yearly' | 'quarterly').
+     *
+     * @return array<string, string>
+     */
+    public static function getAllowedPriceMap(array $settings, string $provider): array
+    {
+        $map = [];
+        if ($provider === 'paddle') {
+            $m = trim((string) ($settings['paddle_monthly_price_id'] ?? ''));
+            if ($m !== '') {
+                $map[$m] = 'monthly';
+            }
+            if (($settings['yearly_plan_enabled'] ?? '0') === '1') {
+                $y = trim((string) ($settings['paddle_yearly_price_id'] ?? ''));
+                if ($y !== '') {
+                    $map[$y] = 'yearly';
+                }
+            }
+            if (($settings['quarterly_promo_enabled'] ?? '0') === '1') {
+                $q = trim((string) ($settings['paddle_quarterly_price_id'] ?? ''));
+                if ($q !== '') {
+                    $map[$q] = 'quarterly';
+                }
+            }
+            return $map;
+        }
+
+        $m = trim((string) ($settings['mercadopago_monthly_plan_id'] ?? ''));
+        if ($m !== '') {
+            $map[$m] = 'monthly';
+        }
+        if (($settings['yearly_plan_enabled'] ?? '0') === '1') {
+            $y = trim((string) ($settings['mercadopago_yearly_plan_id'] ?? ''));
+            if ($y !== '') {
+                $map[$y] = 'yearly';
+            }
+        }
+        if (($settings['quarterly_promo_enabled'] ?? '0') === '1') {
+            $q = trim((string) ($settings['mercadopago_quarterly_plan_id'] ?? ''));
+            if ($q !== '') {
+                $map[$q] = 'quarterly';
+            }
+        }
+        return $map;
+    }
+
+    public static function defaultPeriodEndForCycle(string $cycle): string
+    {
+        return match ($cycle) {
+            'yearly' => date('Y-m-d H:i:s', strtotime('+1 year +2 days')),
+            'quarterly' => date('Y-m-d H:i:s', strtotime('+3 months +2 days')),
+            default => date('Y-m-d H:i:s', strtotime('+1 month +2 days')),
+        };
     }
 
     public static function isPublicHttpsUrlValidForEnv(string $url, string $env): bool
@@ -563,22 +761,27 @@ class BillingWebhookController
     }
 
     /**
-     * Calcula en servidor `checkout_ready` y el estado separado entre `config_loaded` y `external_validated`.
+     * Calcula en servidor `checkout_ready` por proveedor y ciclo, diferenciando `config_loaded` vs `external_validated`.
      */
     public static function computeProviderReadiness(array $settings, array $secrets, string $env): array
     {
         $clientToken = trim((string) ($settings['paddle_client_token'] ?? ''));
         $priceId = trim((string) ($settings['paddle_monthly_price_id'] ?? ''));
+        $directLink = trim((string) ($settings['paddle_monthly_checkout_url'] ?? ''));
+        $checkoutMode = ($settings['paddle_checkout_mode'] ?? 'overlay') === 'payment_link' ? 'payment_link' : 'overlay';
 
         $paddleTokenValid = $env === 'production'
             ? (str_starts_with($clientToken, 'live_') && strlen($clientToken) >= 12)
             : (str_starts_with($clientToken, 'test_') && strlen($clientToken) >= 12);
+        $paddleLinkValid = $directLink !== '' && self::isPublicHttpsUrlValidForEnv($directLink, $env);
         $paddlePriceValid = (bool) preg_match('/^pri_[a-z0-9]{8,}$/i', $priceId);
+        $paddleEntryValid = $checkoutMode === 'payment_link' ? ($paddleLinkValid && $paddlePriceValid) : ($paddleTokenValid && $paddlePriceValid);
+
         $paddleSecretsOk = $secrets['paddle_webhook_secret'] !== ''
             && $secrets['paddle_api_key'] !== ''
             && $secrets['paddle_secret_env_valid'] === true;
 
-        $paddleConfigLoaded = $paddleTokenValid && $paddlePriceValid && $paddleSecretsOk;
+        $paddleConfigLoaded = $paddleEntryValid && $paddleSecretsOk;
         $paddleCheckoutReady = ($settings['paddle_enabled'] === '1') && $paddleConfigLoaded;
 
         $mpUrl = trim((string) ($settings['mercadopago_monthly_url'] ?? ''));
@@ -599,7 +802,7 @@ class BillingWebhookController
         $mpCheckoutReady = ($settings['mercadopago_enabled'] === '1') && $mpConfigLoaded;
 
         return [
-            'paddle_token_valid' => $paddleTokenValid,
+            'paddle_token_valid' => $paddleModeTokenOk = ($checkoutMode === 'payment_link' ? $paddleLinkValid : $paddleTokenValid),
             'paddle_price_valid' => $paddlePriceValid,
             'paddle_secrets_configured' => $paddleSecretsOk,
             'paddle_config_loaded' => $paddleConfigLoaded,
@@ -617,34 +820,59 @@ class BillingWebhookController
 
     /**
      * GET /billing/checkout-config
-     * Expone únicamente estado `checkout_ready` calculado en servidor y precios reales mensuales (jamás secretos ni URLs de fallback).
+     * Expone únicamente `checkout_ready` calculado en servidor y los planes habilitados por el administrador (jamás secretos ni URLs de fallback).
      */
     public function checkoutConfig(Request $req): void
     {
         $pdo = Database::pdo();
-        $env = self::resolveServerEnvironment();
+        $env = self::resolveServerEnvironment(null, $pdo);
         $settings = self::getBillingSettings($pdo, $env);
-        $secrets = self::getPrivateSecrets($env);
+        $secrets = self::getPrivateSecrets($env, $pdo);
         $readiness = self::computeProviderReadiness($settings, $secrets, $env);
 
-        $mpPriceArs = is_numeric($settings['mercadopago_monthly_price_ars'] ?? null)
+        $monthlyUsd = is_numeric($settings['paddle_monthly_price_usd'] ?? null) && (float) $settings['paddle_monthly_price_usd'] > 0
+            ? number_format((float) $settings['paddle_monthly_price_usd'], 2, '.', '')
+            : self::DEFAULT_MONTHLY_PRICE_USD;
+        $yearlyUsd = (($settings['yearly_plan_enabled'] ?? '0') === '1' && is_numeric($settings['paddle_yearly_price_usd'] ?? null) && (float) $settings['paddle_yearly_price_usd'] > 0 && trim($settings['paddle_yearly_price_id']) !== '')
+            ? number_format((float) $settings['paddle_yearly_price_usd'], 2, '.', '')
+            : null;
+        $quarterlyUsd = (($settings['quarterly_promo_enabled'] ?? '0') === '1' && is_numeric($settings['paddle_quarterly_price_usd'] ?? null) && (float) $settings['paddle_quarterly_price_usd'] > 0 && trim($settings['paddle_quarterly_price_id']) !== '')
+            ? number_format((float) $settings['paddle_quarterly_price_usd'], 2, '.', '')
+            : null;
+
+        $mpMonthlyArs = is_numeric($settings['mercadopago_monthly_price_ars'] ?? null) && (float) $settings['mercadopago_monthly_price_ars'] > 0
             ? round((float) $settings['mercadopago_monthly_price_ars'], 2)
+            : null;
+        $mpYearlyArs = (($settings['yearly_plan_enabled'] ?? '0') === '1' && is_numeric($settings['mercadopago_yearly_price_ars'] ?? null) && (float) $settings['mercadopago_yearly_price_ars'] > 0 && trim($settings['mercadopago_yearly_plan_id']) !== '')
+            ? round((float) $settings['mercadopago_yearly_price_ars'], 2)
+            : null;
+        $mpQuarterlyArs = (($settings['quarterly_promo_enabled'] ?? '0') === '1' && is_numeric($settings['mercadopago_quarterly_price_ars'] ?? null) && (float) $settings['mercadopago_quarterly_price_ars'] > 0 && trim($settings['mercadopago_quarterly_plan_id']) !== '')
+            ? round((float) $settings['mercadopago_quarterly_price_ars'], 2)
             : null;
 
         Response::ok([
             'environment' => $env,
+            'is_sandbox_mode' => $env === 'staging',
             'product_name' => 'Pizzalog Tools Monthly',
-            'billing_interval' => 'monthly',
+            'yearly_enabled' => ($settings['yearly_plan_enabled'] ?? '0') === '1' && ($yearlyUsd !== null || $mpYearlyArs !== null),
+            'quarterly_enabled' => ($settings['quarterly_promo_enabled'] ?? '0') === '1' && ($quarterlyUsd !== null || $mpQuarterlyArs !== null),
+            'quarterly_label' => trim((string) ($settings['quarterly_promo_label'] ?? 'Promo 3 Meses')) ?: 'Promo 3 Meses',
+            'guarantee_days' => max(0, (int) ($settings['guarantee_days'] ?? 7)),
             'paddle' => [
                 'checkout_ready' => $readiness['paddle_checkout_ready'],
+                'checkout_mode' => ($settings['paddle_checkout_mode'] ?? 'overlay') === 'payment_link' ? 'payment_link' : 'overlay',
                 'paddle_environment' => $env === 'staging' ? 'sandbox' : 'production',
                 'currency' => 'USD',
-                'monthly_price' => self::MONTHLY_PRICE_USD,
+                'monthly_price' => $monthlyUsd,
+                'yearly_price' => $yearlyUsd,
+                'quarterly_price' => $quarterlyUsd,
             ],
             'mercadopago' => [
                 'checkout_ready' => $readiness['mercadopago_checkout_ready'],
                 'currency' => 'ARS',
-                'monthly_price' => ($mpPriceArs !== null && $mpPriceArs > 0) ? $mpPriceArs : null,
+                'monthly_price' => $mpMonthlyArs,
+                'yearly_price' => $mpYearlyArs,
+                'quarterly_price' => $mpQuarterlyArs,
             ],
             'support' => [
                 'whatsapp_phone' => $settings['whatsapp_phone'],
@@ -655,25 +883,36 @@ class BillingWebhookController
 
     /**
      * POST /billing/checkout-session
-     * Valida email obligatorio y registra un `checkout_session_id` interno antes de abrir Paddle o Mercado Pago.
+     * Valida email obligatorio y registra `checkout_session_id` interno antes de abrir Paddle o Mercado Pago.
      */
     public function createCheckoutSession(Request $req): void
     {
         $pdo = Database::pdo();
-        $env = self::resolveServerEnvironment();
+        $env = self::resolveServerEnvironment(null, $pdo);
         $provider = strtolower(trim((string) $req->input('provider', '')));
+        $cycle = strtolower(trim((string) $req->input('cycle', 'monthly')));
         $email = strtolower(trim((string) $req->input('email', '')));
 
         if (!in_array($provider, ['paddle', 'mercadopago'], true)) {
             Response::error('Proveedor de pago inválido', 422);
+        }
+        if (!in_array($cycle, ['monthly', 'yearly', 'quarterly'], true)) {
+            Response::error('Ciclo de facturación inválido', 422);
         }
         if ($email === '' || strlen($email) > 190 || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
             Response::error('Ingresá un email válido antes de continuar al pago', 422);
         }
 
         $settings = self::getBillingSettings($pdo, $env);
-        $secrets = self::getPrivateSecrets($env);
+        $secrets = self::getPrivateSecrets($env, $pdo);
         $readiness = self::computeProviderReadiness($settings, $secrets, $env);
+
+        if ($cycle === 'yearly' && ($settings['yearly_plan_enabled'] ?? '0') !== '1') {
+            Response::error('El plan anual no está habilitado actualmente', 422);
+        }
+        if ($cycle === 'quarterly' && ($settings['quarterly_promo_enabled'] ?? '0') !== '1') {
+            Response::error('La promoción trimestral no está habilitada actualmente', 422);
+        }
 
         if ($provider === 'paddle' && !$readiness['paddle_checkout_ready']) {
             Response::error('El checkout internacional no está disponible en este momento', 503);
@@ -683,31 +922,63 @@ class BillingWebhookController
         }
 
         $sessionId = 'chk_' . bin2hex(random_bytes(16));
-        $priceOrPlanId = $provider === 'paddle'
-            ? trim($settings['paddle_monthly_price_id'])
-            : trim($settings['mercadopago_monthly_plan_id']);
         $expiresAt = date('Y-m-d H:i:s', time() + 7200);
 
-        $stmt = $pdo->prepare(
-            'INSERT INTO tools_checkout_sessions
-                (session_id, environment, provider, expected_email, price_or_plan_id, status, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)'
-        );
-        $stmt->execute([$sessionId, $env, $provider, $email, $priceOrPlanId, 'created', $expiresAt]);
-
         if ($provider === 'paddle') {
+            $priceId = trim((string) ($settings["paddle_{$cycle}_price_id"] ?? ''));
+            $directUrl = trim((string) ($settings["paddle_{$cycle}_checkout_url"] ?? ''));
+            if ($priceId === '') {
+                Response::error('El ciclo seleccionado no tiene Price ID configurado en Paddle', 503);
+            }
+
+            $pdo->prepare(
+                'INSERT INTO tools_checkout_sessions
+                    (session_id, environment, provider, expected_email, price_or_plan_id, status, expires_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)'
+            )->execute([$sessionId, $env, 'paddle', $email, $priceId, 'created', $expiresAt]);
+
+            $mode = ($settings['paddle_checkout_mode'] ?? 'overlay') === 'payment_link' && $directUrl !== ''
+                ? 'payment_link'
+                : 'overlay';
+
+            if ($mode === 'payment_link') {
+                $sep = str_contains($directUrl, '?') ? '&' : '?';
+                $targetUrl = $directUrl . $sep . 'customer_email=' . rawurlencode($email);
+                Response::ok([
+                    'checkout_session_id' => $sessionId,
+                    'environment' => $env,
+                    'paddle_environment' => $env === 'staging' ? 'sandbox' : 'production',
+                    'provider' => 'paddle',
+                    'checkout_mode' => 'payment_link',
+                    'checkout_url' => $targetUrl,
+                    'expected_email' => $email,
+                ]);
+            }
+
             Response::ok([
                 'checkout_session_id' => $sessionId,
                 'environment' => $env,
                 'paddle_environment' => $env === 'staging' ? 'sandbox' : 'production',
                 'provider' => 'paddle',
+                'checkout_mode' => 'overlay',
                 'client_token' => trim($settings['paddle_client_token']),
-                'price_id' => $priceOrPlanId,
+                'price_id' => $priceId,
                 'expected_email' => $email,
             ]);
         }
 
-        $baseMpUrl = trim($settings['mercadopago_monthly_url']);
+        $mpPlanId = trim((string) ($settings["mercadopago_{$cycle}_plan_id"] ?? ''));
+        $baseMpUrl = trim((string) ($settings["mercadopago_{$cycle}_url"] ?? ''));
+        if ($mpPlanId === '' || $baseMpUrl === '') {
+            Response::error('El ciclo seleccionado no está configurado en Mercado Pago', 503);
+        }
+
+        $pdo->prepare(
+            'INSERT INTO tools_checkout_sessions
+                (session_id, environment, provider, expected_email, price_or_plan_id, status, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)'
+        )->execute([$sessionId, $env, 'mercadopago', $email, $mpPlanId, 'created', $expiresAt]);
+
         $sep = str_contains($baseMpUrl, '?') ? '&' : '?';
         $mpCheckoutUrl = $baseMpUrl . $sep . 'external_reference=' . rawurlencode($sessionId);
 
@@ -720,9 +991,6 @@ class BillingWebhookController
         ]);
     }
 
-    /**
-     * Valida la firma oficial de Paddle Billing v2: `Paddle-Signature: ts=1671552777;h1=eb4d0dc...`
-     */
     public static function verifyPaddleSignature(
         string $rawBody,
         string $signatureHeader,
@@ -768,9 +1036,6 @@ class BillingWebhookController
         return false;
     }
 
-    /**
-     * Valida la firma x-signature de Mercado Pago exigiendo x-request-id y ventana máxima de 5 minutos.
-     */
     public static function verifyMercadoPagoSignature(
         string $dataId,
         string $requestId,
@@ -824,10 +1089,6 @@ class BillingWebhookController
         return hash_equals($computed, $v1);
     }
 
-    /**
-     * Reclama atómicamente `(environment, provider, event_id)` antes de ejecutar efectos secundarios.
-     * Devuelve `true` si este proceso ganó el reclamo, `false` si ya fue procesado/reclamado antes.
-     */
     public static function claimWebhookEvent(
         \PDO $pdo,
         string $env,
@@ -892,8 +1153,6 @@ class BillingWebhookController
     }
 
     /**
-     * Extrae todos los `price.id` presentes en `data.items` de un evento Paddle Billing v2.
-     *
      * @return string[]
      */
     public static function extractPaddlePriceIds(array $data): array
@@ -1022,7 +1281,6 @@ class BillingWebhookController
             return null;
         }
 
-        // Si el evento fue un pago recurrente, buscar la suscripción padre para verificar su preapproval_plan_id oficial
         if (!$isPreapproval && !empty($decoded['preapproval_id'])) {
             $parentSub = self::fetchMercadoPagoAuthoritativeResource('preapproval', (string) $decoded['preapproval_id'], $accessToken);
             if (is_array($parentSub)) {
@@ -1033,9 +1291,6 @@ class BillingWebhookController
         return $decoded;
     }
 
-    /**
-     * Procesador determinístico de eventos Paddle ya verificados por firma HMAC.
-     */
     public static function processVerifiedPaddleEvent(
         \PDO $pdo,
         string $env,
@@ -1061,7 +1316,7 @@ class BillingWebhookController
             return ['http_code' => 200, 'status' => 'already_processed'];
         }
 
-        $configuredMonthlyPriceId = trim((string) ($settings['paddle_monthly_price_id'] ?? ''));
+        $allowedMap = self::getAllowedPriceMap($settings, 'paddle');
         $extractedPriceIds = self::extractPaddlePriceIds($data);
         $customerId = trim((string) ($data['customer_id'] ?? ''));
         $txnId = str_starts_with($eventType, 'transaction.') ? trim((string) ($data['id'] ?? '')) : trim((string) ($data['transaction_id'] ?? ''));
@@ -1080,7 +1335,6 @@ class BillingWebhookController
                 && strtolower((string) ($data['status'] ?? '')) === 'approved'
             );
 
-        // Buscar suscripción local existente en el mismo entorno
         $existingSub = null;
         if ($subId !== '') {
             $subStmt = $pdo->prepare(
@@ -1090,27 +1344,27 @@ class BillingWebhookController
             $existingSub = $subStmt->fetch(\PDO::FETCH_ASSOC) ?: null;
         }
 
-        // P0.3: Aceptar exclusivamente el Price ID configurado para Tools en el entorno actual
-        $configuredSet = $configuredMonthlyPriceId !== '' ? [$configuredMonthlyPriceId] : [];
-        $matchedConfigured = array_values(array_intersect($extractedPriceIds, $configuredSet));
-        $hasUnrecognizedItems = count($extractedPriceIds) !== count($matchedConfigured);
+        // P0.3: Aceptar exclusivamente exactamente 1 Price ID habilitado en el mapa del entorno actual (sin fallbacks por texto)
+        $matchedPriceIds = array_values(array_intersect($extractedPriceIds, array_keys($allowedMap)));
+        $hasUnrecognizedItems = count($extractedPriceIds) !== count($matchedPriceIds);
+        $matchedPriceId = count($matchedPriceIds) === 1 ? $matchedPriceIds[0] : '';
+        $matchedCycle = $matchedPriceId !== '' ? $allowedMap[$matchedPriceId] : 'monthly';
 
         if (!$isRefundEvent) {
-            if ($configuredMonthlyPriceId === '' || count($matchedConfigured) !== 1 || $hasUnrecognizedItems) {
+            if ($matchedPriceId === '' || $hasUnrecognizedItems) {
                 self::finalizeWebhookEvent($pdo, $env, 'paddle', $eventId, 'ignored_unrecognized_price', 'price_id_not_configured', [
                     'extracted_price_ids' => $extractedPriceIds,
                     'subscription_id' => $subId,
                 ]);
                 return ['http_code' => 200, 'status' => 'ignored_unrecognized_price'];
             }
-        } elseif (!$existingSub && (count($matchedConfigured) !== 1 || $hasUnrecognizedItems)) {
+        } elseif (!$existingSub && ($matchedPriceId === '' || $hasUnrecognizedItems)) {
             self::finalizeWebhookEvent($pdo, $env, 'paddle', $eventId, 'ignored_unrecognized_price', 'refund_for_untracked_subscription', [
                 'subscription_id' => $subId,
             ]);
             return ['http_code' => 200, 'status' => 'ignored_unrecognized_price'];
         }
 
-        // P1: Protección contra eventos fuera de orden (occurred_at más viejo que el último aplicado)
         if ($existingSub && !empty($existingSub['last_event_occurred_at'])) {
             if (strtotime($occurredAt) < strtotime((string) $existingSub['last_event_occurred_at'])) {
                 self::finalizeWebhookEvent($pdo, $env, 'paddle', $eventId, 'ignored_stale_event', 'older_than_last_applied_event', [
@@ -1151,7 +1405,6 @@ class BillingWebhookController
             return ['http_code' => 200, 'status' => 'ignored'];
         }
 
-        // P0.4: Identidad autoritativa desde API de Paddle (jamás otorgar acceso solo por custom_data del navegador)
         $fetcher = $customerFetcher ?? [self::class, 'fetchPaddleAuthoritativeCustomer'];
         $verifiedCustomer = $fetcher($customerId, $txnId, $env, $secrets['paddle_api_key'] ?? '');
         $verifiedEmail = strtolower(trim((string) ($verifiedCustomer['email'] ?? '')));
@@ -1166,7 +1419,6 @@ class BillingWebhookController
                 return ['http_code' => 200, 'status' => 'needs_review'];
             }
 
-            // Correlacionar sesión interna de checkout si está presente en custom_data (solo correlación)
             $customData = is_array($data['custom_data'] ?? null) ? $data['custom_data'] : [];
             $checkoutSessionId = trim((string) ($customData['checkout_session_id'] ?? ''));
             if ($checkoutSessionId !== '') {
@@ -1183,17 +1435,17 @@ class BillingWebhookController
                 ?? null;
             $periodEnd = ($periodEndRaw && strtotime((string) $periodEndRaw) !== false)
                 ? date('Y-m-d H:i:s', strtotime((string) $periodEndRaw))
-                : date('Y-m-d H:i:s', strtotime('+1 month +2 days'));
+                : self::defaultPeriodEndForCycle($matchedCycle);
 
             $prov = self::provisionOrRenewToolsAccount([
                 'environment' => $env,
                 'provider' => 'paddle',
                 'provider_subscription_id' => $subId,
                 'provider_customer_id' => $customerId ?: null,
-                'provider_price_or_plan_id' => $configuredMonthlyPriceId,
+                'provider_price_or_plan_id' => $matchedPriceId,
                 'email' => $verifiedEmail,
                 'name' => $verifiedName,
-                'plan' => 'monthly',
+                'plan' => $matchedCycle,
                 'status' => 'active',
                 'period_end' => $periodEnd,
                 'occurred_at' => $occurredAt,
@@ -1204,7 +1456,8 @@ class BillingWebhookController
             self::finalizeWebhookEvent($pdo, $env, 'paddle', $eventId, 'processed', 'provisioned_or_renewed', [
                 'account_id' => $prov['account_id'],
                 'subscription_id' => $subId,
-                'price_id' => $configuredMonthlyPriceId,
+                'price_id' => $matchedPriceId,
+                'plan' => $matchedCycle,
                 'period_end' => $periodEnd,
                 'email_hash' => substr(hash('sha256', $verifiedEmail), 0, 12),
             ]);
@@ -1213,6 +1466,7 @@ class BillingWebhookController
                 'http_code' => 200,
                 'status' => 'processed',
                 'action' => 'provision_or_renew',
+                'plan' => $matchedCycle,
                 'account_id' => $prov['account_id'],
                 'is_new' => $prov['is_new'],
                 'activation_sent' => $prov['activation_sent'],
@@ -1255,9 +1509,6 @@ class BillingWebhookController
         return ['http_code' => 200, 'status' => 'processed', 'action' => $action];
     }
 
-    /**
-     * Procesador determinístico de eventos Mercado Pago ya verificados por firma x-signature.
-     */
     public static function processVerifiedMercadoPagoEvent(
         \PDO $pdo,
         string $env,
@@ -1285,7 +1536,6 @@ class BillingWebhookController
             return ['http_code' => 200, 'status' => 'already_processed'];
         }
 
-        // P0.4: Consultar obligatoriamente la API oficial de Mercado Pago con Access Token (jamás confiar en payer_email del body)
         $fetcher = $mpFetcher ?? [self::class, 'fetchMercadoPagoAuthoritativeResource'];
         $mpResource = $fetcher($type ?: 'subscription_preapproval', $dataId, $secrets['mercadopago_access_token'] ?? '');
         if (!is_array($mpResource)) {
@@ -1298,19 +1548,19 @@ class BillingWebhookController
 
         $subObj = is_array($mpResource['_parent_preapproval'] ?? null) ? $mpResource['_parent_preapproval'] : $mpResource;
         $incomingPlanId = trim((string) ($subObj['preapproval_plan_id'] ?? ''));
-        $configuredMpPlanId = trim((string) ($settings['mercadopago_monthly_plan_id'] ?? ''));
+        $allowedMpMap = self::getAllowedPriceMap($settings, 'mercadopago');
         $subId = trim((string) ($subObj['id'] ?? ($mpResource['preapproval_id'] ?? $dataId)));
 
-        // P0.3: Aceptar únicamente preapproval_plan_id idéntico al configurado (sin fallbacks por reason, plan ni external_reference)
-        if ($configuredMpPlanId === '' || $incomingPlanId === '' || $incomingPlanId !== $configuredMpPlanId) {
+        // P0.3: Aceptar únicamente un preapproval_plan_id habilitado en el entorno actual (sin fallbacks por reason, plan ni external_reference)
+        if ($incomingPlanId === '' || !isset($allowedMpMap[$incomingPlanId])) {
             self::finalizeWebhookEvent($pdo, $env, 'mercadopago', $eventId, 'ignored_unrecognized_price', 'preapproval_plan_id_not_configured', [
                 'incoming_plan_id' => $incomingPlanId,
                 'subscription_id' => $subId,
             ]);
             return ['http_code' => 200, 'status' => 'ignored_unrecognized_price'];
         }
+        $matchedCycle = $allowedMpMap[$incomingPlanId];
 
-        // Fecha del recurso del proveedor si es más precisa
         $resUpdated = trim((string) ($mpResource['last_modified'] ?? ($mpResource['date_last_updated'] ?? '')));
         if ($occurredRaw === '' && $resUpdated !== '' && strtotime($resUpdated) !== false) {
             $occurredAt = date('Y-m-d H:i:s', strtotime($resUpdated));
@@ -1371,7 +1621,7 @@ class BillingWebhookController
         $nextPayRaw = $subObj['next_payment_date'] ?? ($subObj['auto_recurring']['end_date'] ?? null);
         $periodEnd = ($nextPayRaw && strtotime((string) $nextPayRaw) !== false)
             ? date('Y-m-d H:i:s', strtotime((string) $nextPayRaw . ' +2 days'))
-            : date('Y-m-d H:i:s', strtotime('+1 month +2 days'));
+            : self::defaultPeriodEndForCycle($matchedCycle);
 
         if ($action === 'provision_or_renew') {
             if ($verifiedEmail === '' || !filter_var($verifiedEmail, FILTER_VALIDATE_EMAIL)) {
@@ -1395,10 +1645,10 @@ class BillingWebhookController
                 'provider' => 'mercadopago',
                 'provider_subscription_id' => $subId,
                 'provider_customer_id' => isset($subObj['payer_id']) ? (string) $subObj['payer_id'] : null,
-                'provider_price_or_plan_id' => $configuredMpPlanId,
+                'provider_price_or_plan_id' => $incomingPlanId,
                 'email' => $verifiedEmail,
                 'name' => $verifiedName,
-                'plan' => 'monthly',
+                'plan' => $matchedCycle,
                 'status' => 'active',
                 'period_end' => $periodEnd,
                 'occurred_at' => $occurredAt,
@@ -1409,7 +1659,8 @@ class BillingWebhookController
             self::finalizeWebhookEvent($pdo, $env, 'mercadopago', $eventId, 'processed', 'provisioned_or_renewed', [
                 'account_id' => $prov['account_id'],
                 'subscription_id' => $subId,
-                'plan_id' => $configuredMpPlanId,
+                'plan_id' => $incomingPlanId,
+                'plan' => $matchedCycle,
                 'period_end' => $periodEnd,
                 'email_hash' => substr(hash('sha256', $verifiedEmail), 0, 12),
             ]);
@@ -1418,6 +1669,7 @@ class BillingWebhookController
                 'http_code' => 200,
                 'status' => 'processed',
                 'action' => 'provision_or_renew',
+                'plan' => $matchedCycle,
                 'account_id' => $prov['account_id'],
                 'is_new' => $prov['is_new'],
                 'activation_sent' => $prov['activation_sent'],
@@ -1452,12 +1704,6 @@ class BillingWebhookController
         return ['http_code' => 200, 'status' => 'processed', 'action' => $action];
     }
 
-    /**
-     * Aplica las políticas explícitas de ciclo de vida:
-     * - cancel: conserva acceso activo hasta `current_period_end` (no corta antes del fin pagado).
-     * - past_due: aplica período de gracia explícito de 3 días.
-     * - refund: revoca acceso de inmediato (fraude/reembolso/chargeback).
-     */
     public static function applySubscriptionLifecycleTransition(
         \PDO $pdo,
         int $subscriptionRowId,
@@ -1474,7 +1720,6 @@ class BillingWebhookController
                   WHERE id = ?'
             )->execute(['cancelled', $currentPeriodEnd, $occurredAt, $eventId, $subscriptionRowId]);
 
-            // Mantener is_active = 1 hasta current_period_end; ToolsAuth bloquea automáticamente al vencer expires_at
             $pdo->prepare(
                 'UPDATE tools_accounts SET subscription_status = ?, expires_at = ? WHERE id = ?'
             )->execute(['cancelled', $currentPeriodEnd, $accountId]);
@@ -1511,13 +1756,11 @@ class BillingWebhookController
         }
     }
 
-    /**
-     * POST /billing/webhook/paddle
-     */
     public function paddle(Request $req): void
     {
-        $env = self::resolveServerEnvironment();
-        $secrets = self::getPrivateSecrets($env);
+        $pdo = Database::pdo();
+        $env = self::resolveServerEnvironment(null, $pdo);
+        $secrets = self::getPrivateSecrets($env, $pdo);
         $secret = $secrets['paddle_webhook_secret'];
 
         if ($secret === '' || !$secrets['paddle_secret_env_valid']) {
@@ -1536,7 +1779,6 @@ class BillingWebhookController
             Response::error('Invalid webhook payload', 400);
         }
 
-        $pdo = Database::pdo();
         $settings = self::getBillingSettings($pdo, $env);
         $result = self::processVerifiedPaddleEvent($pdo, $env, $payload, $settings, $secrets, null, true);
 
@@ -1546,13 +1788,11 @@ class BillingWebhookController
         Response::ok(['status' => $result['status'], 'action' => $result['action'] ?? null]);
     }
 
-    /**
-     * POST /billing/webhook/mercadopago
-     */
     public function mercadoPago(Request $req): void
     {
-        $env = self::resolveServerEnvironment();
-        $secrets = self::getPrivateSecrets($env);
+        $pdo = Database::pdo();
+        $env = self::resolveServerEnvironment(null, $pdo);
+        $secrets = self::getPrivateSecrets($env, $pdo);
         $mpSecret = $secrets['mercadopago_webhook_secret'];
 
         if ($mpSecret === '' || $secrets['mercadopago_access_token'] === '' || !$secrets['mp_secret_env_valid']) {
@@ -1575,7 +1815,6 @@ class BillingWebhookController
             Response::error('Invalid webhook signature', 401);
         }
 
-        $pdo = Database::pdo();
         $settings = self::getBillingSettings($pdo, $env);
         $result = self::processVerifiedMercadoPagoEvent($pdo, $env, $payload, $type, $dataId, $settings, $secrets, null, true);
 
@@ -1585,14 +1824,11 @@ class BillingWebhookController
         Response::ok(['status' => $result['status'], 'action' => $result['action'] ?? null]);
     }
 
-    /**
-     * POST /billing/webhook/lemonsqueezy
-     * Compatibilidad pasiva solo para suscripciones previas; rechaza 503 si no tiene secreto configurado.
-     */
     public function lemonSqueezy(Request $req): void
     {
-        $env = self::resolveServerEnvironment();
-        $secrets = self::getPrivateSecrets($env);
+        $pdo = Database::pdo();
+        $env = self::resolveServerEnvironment(null, $pdo);
+        $secrets = self::getPrivateSecrets($env, $pdo);
         $secret = $secrets['lemonsqueezy_webhook_secret'];
         if ($secret === '') {
             Response::error('Billing webhook not configured', 503);
@@ -1614,7 +1850,6 @@ class BillingWebhookController
             Response::error('Invalid webhook payload', 400);
         }
 
-        $pdo = Database::pdo();
         $eventName = trim((string) ($payload['meta']['event_name'] ?? ''));
         $data = is_array($payload['data'] ?? null) ? $payload['data'] : [];
         $eventId = trim((string) ($payload['meta']['custom_data']['event_id'] ?? ($data['id'] ?? '')));
@@ -1656,10 +1891,6 @@ class BillingWebhookController
     }
 
     /**
-     * Crea o renueva una cuenta comercial de Pizzalog Tools en el entorno del servidor.
-     * - Si la cuenta ya tiene contraseña definida, extiende `expires_at` SIN enviar otro email de activación.
-     * - Persiste solo un resumen mínimo (`summary_json`) sin guardar payloads crudos ni secretos.
-     *
      * @return array{account_id: int, is_new: bool, activation_sent: bool, activation_link: ?string}
      */
     public static function provisionOrRenewToolsAccount(array $d, ?\PDO $pdo = null, bool $sendEmail = true): array
@@ -1671,7 +1902,7 @@ class BillingWebhookController
         $name = trim((string) ($d['name'] ?? '')) ?: 'Usuario Pizzalog';
         $environment = in_array(($d['environment'] ?? ''), ['staging', 'production'], true)
             ? (string) $d['environment']
-            : self::resolveServerEnvironment();
+            : self::resolveServerEnvironment(null, $pdo);
         $periodEnd = (string) $d['period_end'];
         $plan = (string) ($d['plan'] ?? 'monthly');
         $priceOrPlanId = isset($d['provider_price_or_plan_id']) ? (string) $d['provider_price_or_plan_id'] : null;
@@ -1708,7 +1939,6 @@ class BillingWebhookController
                   WHERE id = ?'
             )->execute([$periodEnd, 'active', $plan, $accountId]);
 
-            // Solo generar token de activación si la cuenta aún no tiene contraseña propia
             if (empty($existing['password_hash'])) {
                 $activationToken = bin2hex(random_bytes(32));
                 $tokenExpiresAt = date('Y-m-d H:i:s', strtotime('+7 days'));
@@ -1720,6 +1950,7 @@ class BillingWebhookController
         $summaryJson = (string) json_encode([
             'provider' => $d['provider'],
             'price_or_plan_id' => $priceOrPlanId,
+            'plan' => $plan,
             'period_end' => $periodEnd,
             'updated_by_event' => $eventId,
         ], JSON_UNESCAPED_UNICODE);
@@ -1778,7 +2009,12 @@ class BillingWebhookController
             $toolsBaseUrl = trim((string) ($settings['tools_public_url'] ?? 'https://tools.pizzalog.net'), '/');
             $activationLink = "{$toolsBaseUrl}/?activate={$activationToken}";
             if ($sendEmail) {
-                $activationSent = Mailer::sendToolsActivation($email, $name, $activationLink, 'Mensual');
+                $planLabel = match ($plan) {
+                    'yearly' => 'Anual',
+                    'quarterly' => 'Trimestral',
+                    default => 'Mensual',
+                };
+                $activationSent = Mailer::sendToolsActivation($email, $name, $activationLink, $planLabel);
             }
         }
 
@@ -1790,17 +2026,13 @@ class BillingWebhookController
         ];
     }
 
-    /**
-     * P1: Reconciliación diaria con Paddle y Mercado Pago para mantener fechas y estados al día
-     * ante webhooks caídos o demorados.
-     */
     public static function reconcileSubscriptions(
         \PDO $pdo,
         string $env,
         ?callable $paddleSubFetcher = null,
         ?callable $mpSubFetcher = null
     ): array {
-        $secrets = self::getPrivateSecrets($env);
+        $secrets = self::getPrivateSecrets($env, $pdo);
         $stmt = $pdo->prepare(
             "SELECT * FROM tools_subscriptions
               WHERE environment = ? AND status IN ('active', 'past_due', 'cancelled')

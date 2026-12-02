@@ -49,26 +49,28 @@ function verifyMercadoPagoSignatureJs(dataId, requestId, signatureHeader, secret
   return v1.length === computed.length && crypto.timingSafeEqual(Buffer.from(v1), Buffer.from(computed));
 }
 
-test('Pizzalog Tools — Cierre de producción del panel de pagos y webhooks (P0 + P1)', async (t) => {
-  await t.test('P0.1: Separación estricta staging/Sandbox vs producción, credenciales no mezcladas e insignia visible', () => {
+test('Pizzalog Tools — Consola integral autogestionable de pagos, bóveda cifrada y webhooks (P0 + P1)', async (t) => {
+  await t.test('P0.1: Separación estricta staging/Sandbox vs producción, conmutador admin aislado, credenciales validadas e insignia visible', () => {
     const webhookCtrl = readRepo('backend/src/Controllers/BillingWebhookController.php');
     const adminCtrl = readRepo('backend/src/Controllers/ToolsAdminController.php');
     const adminPanel = readRepo('frontend/apps/tools/src/ToolsBillingAdminPanel.tsx');
 
-    // Entorno resuelto en servidor, jamás aceptado como parámetro libre del navegador
+    // Entorno resuelto en servidor por instalación o modo admin autenticado, jamás por parámetro libre de comprador
     assert.ok(webhookCtrl.includes('public static function resolveServerEnvironment('));
+    assert.ok(webhookCtrl.includes('public static function setActiveBillingMode('));
     assert.ok(webhookCtrl.includes('SELECT setting_key, setting_value FROM tools_billing_settings WHERE environment = ?'));
     assert.ok(adminCtrl.includes("str_starts_with(\$paddleClientToken, 'test_')"));
     assert.ok(adminCtrl.includes("str_starts_with(\$paddleClientToken, 'live_')"));
     assert.ok(webhookCtrl.includes("str_starts_with(\$paddleApiKey, 'pdl_sdbx_')"));
     assert.ok(webhookCtrl.includes("str_starts_with(\$paddleApiKey, 'pdl_live_')"));
 
-    // Simulador prohibido en modo execute cuando el servidor es production
+    // Simulador prohibido en modo execute cuando el entorno activo es production
     assert.ok(adminCtrl.includes("\$mode === 'execute' && \$env === 'production'"));
 
     // Insignia inequívoca en el encabezado del panel admin
     assert.ok(adminPanel.includes('ENTORNO SERVIDOR: STAGING / PRUEBAS (SANDBOX)'));
     assert.ok(adminPanel.includes('ENTORNO SERVIDOR: PRODUCCIÓN / COBROS REALES'));
+    assert.ok(adminPanel.includes("'/tools/admin/billing/mode'"));
   });
 
   await t.test('P0.2: Webhooks rechazan falta de secreto (503), headers ausentes (401), payload alterado y timestamp vencido (>5m)', () => {
@@ -109,8 +111,9 @@ test('Pizzalog Tools — Cierre de producción del panel de pagos y webhooks (P0
   await t.test('P0.3 y P0.4: Allowlist estricta de Price ID / Plan ID, sin fallbacks por texto, e identidad autoritativa vía API', () => {
     const webhookCtrl = readRepo('backend/src/Controllers/BillingWebhookController.php');
 
-    // Registra ignored_unrecognized_price cuando price_id o preapproval_plan_id no coincide exactamente
+    // Registra ignored_unrecognized_price cuando price_id o preapproval_plan_id no coincide exactamente con los planes habilitados
     assert.ok(webhookCtrl.includes("'ignored_unrecognized_price'"));
+    assert.ok(webhookCtrl.includes('public static function getAllowedPriceMap('));
     assert.ok(!webhookCtrl.includes("matchedBy = 'default_monthly'"), 'Eliminado fallback default_monthly');
     assert.ok(!webhookCtrl.includes("matchedBy = 'reason_text'"), 'Eliminado fallback por texto reason');
     assert.ok(webhookCtrl.includes('provider_price_or_plan_id'), 'Guarda Price ID / Plan ID exacto en suscripción');
@@ -122,7 +125,7 @@ test('Pizzalog Tools — Cierre de producción del panel de pagos y webhooks (P0
     assert.ok(!webhookCtrl.includes("\$customData['tools_email']"), 'Jamás usa custom_data.tools_email para otorgar acceso');
   });
 
-  await t.test('P0.5 y P0.6: Checkout público sin URLs de fallback, USD 18.99 mensual único, email obligatorio y separación USD vs ARS', () => {
+  await t.test('P0.5 y P0.6: Checkout público sin URLs de fallback, USD 18.99 mensual por defecto, email obligatorio y separación USD vs ARS', () => {
     const plansModal = readRepo('frontend/apps/tools/src/CommercialPlansModal.tsx');
     const adminPanel = readRepo('frontend/apps/tools/src/ToolsBillingAdminPanel.tsx');
 
@@ -131,11 +134,11 @@ test('Pizzalog Tools — Cierre de producción del panel de pagos y webhooks (P0
     assert.ok(!plansModal.includes('preapproval_plan_id=tools-'));
     assert.ok(!plansModal.includes('lemonsqueezy'));
 
-    // Pricing y alcance comercial exacto: USD 18.99/mes, sin selector anual, sin cotización fija 1250, email obligatorio y sesión interna
+    // Pricing comercial por defecto USD 18.99/mes, sin cotización fija 1250, email obligatorio y sesión interna
     assert.ok(plansModal.includes('18.99'));
     assert.ok(!plansModal.includes('1250'), 'Eliminado cálculo ARS por cotización fija en tarjeta internacional');
-    assert.ok(!plansModal.includes('2 meses gratis'), 'Oculto selector y promesa anual');
-    assert.ok(!plansModal.includes('49.99'), 'No publica oferta de 3 meses');
+    assert.ok(!plansModal.includes('2 meses gratis'));
+    assert.ok(!plansModal.includes('49.99'));
     assert.ok(plansModal.includes("toolsFetch('/billing/checkout-session'"));
     assert.ok(plansModal.includes('disabled={!emailValid'));
     assert.ok(plansModal.includes('Próximamente'));
@@ -145,17 +148,25 @@ test('Pizzalog Tools — Cierre de producción del panel de pagos y webhooks (P0
     assert.ok(adminPanel.includes('Validación externa real:'));
   });
 
-  await t.test('P1: Secretos privados fuera de BD/UI, migración explícita 037 sin DDL en HTTP, idempotencia, ordenamiento y docs sin Lemon Squeezy', () => {
+  await t.test('P1: Bóveda cifrada AES-256-GCM sin exponer secretos en claro, rutas protegidas [$auth, $admin], migración 037 y CRM completo', () => {
     const webhookCtrl = readRepo('backend/src/Controllers/BillingWebhookController.php');
     const adminCtrl = readRepo('backend/src/Controllers/ToolsAdminController.php');
-    const adminPanel = readRepo('frontend/apps/tools/src/ToolsBillingAdminPanel.tsx');
     const indexPhp = readRepo('backend/public/index.php');
 
-    // Rutas protegidas [$auth, $admin] + nuevos endpoints checkout-session y reconcile
+    // Cifrado autenticado AES-256-GCM en servidor para secretos editables desde el panel admin
+    assert.ok(webhookCtrl.includes("openssl_encrypt(\$trimmed, 'aes-256-gcm'"));
+    assert.ok(webhookCtrl.includes("openssl_decrypt(\$cipher, 'aes-256-gcm'"));
+    assert.ok(webhookCtrl.includes('public static function maskSecretPreview('));
+    assert.ok(adminCtrl.includes('BillingWebhookController::encryptSecret('));
+    assert.ok(!webhookCtrl.includes("'paddle_webhook_secret' => \$secrets['paddle_webhook_secret']"), 'Nunca devuelve secretos en texto plano');
+
+    // Rutas protegidas [$auth, $admin] + endpoints de modo, migración, cuentas y reconciliación
     assert.match(indexPhp, /'\/billing\/checkout-session'.*BillingWebhookController::class,\s*'createCheckoutSession'/);
     for (const adminRoute of [
       '/tools/admin/accounts',
+      '/tools/admin/accounts/update',
       '/tools/admin/billing/config',
+      '/tools/admin/billing/mode',
       '/tools/admin/billing/migrate',
       '/tools/admin/billing/overview',
       '/tools/admin/billing/test-webhook',
@@ -169,16 +180,11 @@ test('Pizzalog Tools — Cierre de producción del panel de pagos y webhooks (P0
       }
     }
 
-    // Sin __construct con ensureTables() ni CREATE TABLE durante métodos HTTP
+    // Sin __construct con ensureTables() ni CREATE TABLE durante métodos HTTP públicos
     assert.ok(!webhookCtrl.includes('self::ensureTables('), 'Eliminado DDL implícito durante requests HTTP');
     assert.ok(!adminCtrl.includes('ensureTables('), 'ToolsAdminController no ejecuta DDL en requests HTTP');
     assert.ok(fs.existsSync(path.resolve(REPO_ROOT, 'backend/migrations/migration_037_tools_billing_production_hardening.sql')));
     assert.ok(fs.existsSync(path.resolve(REPO_ROOT, 'backend/tools/reconcile_tools_billing_cli.php')));
-
-    // El panel admin no envía ni muestra secretos ni links de activación
-    assert.ok(!adminPanel.includes('paddle_webhook_secret_masked'));
-    assert.ok(!adminPanel.includes('activation_link'));
-    assert.ok(adminCtrl.includes('no puede guardarse desde el navegador'));
 
     // Idempotencia atómica, protección fuera de orden y estados de ciclo de vida
     assert.ok(webhookCtrl.includes('public static function claimWebhookEvent('));

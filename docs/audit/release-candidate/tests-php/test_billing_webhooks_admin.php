@@ -357,4 +357,33 @@ $recSummary = BillingWebhookController::reconcileSubscriptions(
 );
 assertCond($recSummary['checked'] >= 1 && $recSummary['updated'] >= 1, '8c. Reconciliación diaria sincroniza fechas desde proveedor');
 
+// 9. Bóveda cifrada AES-256-GCM en DB, cambio de modo operativo y allowlist de planes opcionales (anual/trimestral)
+Config::load([
+    'jwt' => ['secret' => 'super-jwt-vault-test-key-2026'],
+    'tools' => [],
+    'paddle' => [],
+    'mercadopago' => [],
+]);
+$cipherApiKey = BillingWebhookController::encryptSecret('pdl_live_vault_secret_key_9988');
+assertCond(str_starts_with($cipherApiKey, 'enc:v1:') && !str_contains($cipherApiKey, 'pdl_live_'), '9a. Secreto se cifra con AES-256-GCM sin exponer texto plano');
+assertCond(BillingWebhookController::decryptSecret($cipherApiKey) === 'pdl_live_vault_secret_key_9988', '9b. Descifrado autenticado exacto en servidor');
+ToolsAdminController::upsertSetting($pdo, 'production', 'enc_paddle_api_key', $cipherApiKey);
+$vaultSecrets = BillingWebhookController::getPrivateSecrets('production', $pdo);
+assertCond($vaultSecrets['paddle_api_key'] === 'pdl_live_vault_secret_key_9988' && $vaultSecrets['paddle_secret_env_valid'] === true, '9c. getPrivateSecrets lee bóveda cifrada por entorno');
+assertCond(!str_contains(BillingWebhookController::maskSecretPreview($vaultSecrets['paddle_api_key']), 'vault_secret'), '9d. Vista previa enmascarada jamás expone el secreto completo');
+
+BillingWebhookController::setActiveBillingMode($pdo, 'staging');
+assertCond(BillingWebhookController::resolveServerEnvironment(['HTTP_HOST' => 'api.pizzalog.net'], $pdo) === 'staging', '9e. Modo Pruebas activable desde panel en servidor principal');
+BillingWebhookController::setActiveBillingMode($pdo, 'production');
+assertCond(BillingWebhookController::resolveServerEnvironment(['HTTP_HOST' => 'api.pizzalog.net'], $pdo) === 'production', '9f. Modo Producción restaurable desde panel en servidor principal');
+
+ToolsAdminController::upsertSetting($pdo, 'production', 'paddle_monthly_price_id', 'pri_01prodmonthly1899');
+ToolsAdminController::upsertSetting($pdo, 'production', 'paddle_quarterly_price_id', 'pri_01prodquarterly4999');
+ToolsAdminController::upsertSetting($pdo, 'production', 'quarterly_promo_enabled', '0');
+$prodMapDisabled = BillingWebhookController::getAllowedPriceMap(BillingWebhookController::getBillingSettings($pdo, 'production'), 'paddle');
+assertCond(isset($prodMapDisabled['pri_01prodmonthly1899']) && !isset($prodMapDisabled['pri_01prodquarterly4999']), '9g. Promo trimestral apagada no entra en allowlist de webhooks');
+ToolsAdminController::upsertSetting($pdo, 'production', 'quarterly_promo_enabled', '1');
+$prodMapEnabled = BillingWebhookController::getAllowedPriceMap(BillingWebhookController::getBillingSettings($pdo, 'production'), 'paddle');
+assertCond(($prodMapEnabled['pri_01prodquarterly4999'] ?? '') === 'quarterly', '9h. Promo trimestral encendida entra en allowlist con ciclo quarterly');
+
 echo "ALL PRODUCTION BILLING HARDENING PHP TESTS PASSED\n";
