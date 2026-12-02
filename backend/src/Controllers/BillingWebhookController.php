@@ -14,12 +14,76 @@ class BillingWebhookController
     public const SIGNATURE_TOLERANCE_SEC = 300;
 
     /**
-     * Migración explícita e idempotente SOLO para CLI o suites automatizadas (SQLite/MySQL).
-     * NUNCA se invoca durante una solicitud HTTP en producción/staging.
+     * Inspecciona sin modificar nada si las tablas y columnas requeridas por la Migración 037
+     * están presentes en la base de datos actual. Evita errores 500 cuando falta correr la migración.
+     *
+     * @return array{ready: bool, missing: string[]}
      */
-    public static function migrateSchema(\PDO $pdo): void
+    public static function inspectSchemaStatus(\PDO $pdo): array
     {
         $driver = (string) $pdo->getAttribute(\PDO::ATTR_DRIVER_NAME);
+        $required = [
+            'tools_accounts' => ['id', 'email', 'environment', 'password_hash', 'is_active', 'expires_at', 'activation_token', 'activation_token_expires_at', 'subscription_status', 'subscription_plan'],
+            'tools_billing_settings' => ['environment', 'setting_key', 'setting_value'],
+            'tools_checkout_sessions' => ['session_id', 'environment', 'provider', 'expected_email', 'price_or_plan_id', 'status', 'expires_at'],
+            'tools_subscriptions' => ['id', 'tools_account_id', 'environment', 'provider', 'provider_subscription_id', 'provider_price_or_plan_id', 'plan', 'status', 'current_period_end', 'grace_until', 'last_event_occurred_at', 'last_event_id', 'summary_json'],
+            'billing_webhook_events' => ['id', 'environment', 'provider', 'event_id', 'event_type', 'occurred_at', 'processing_status', 'status_reason', 'minimal_meta_json', 'received_at', 'processed_at'],
+        ];
+
+        $missing = [];
+        foreach ($required as $table => $neededCols) {
+            try {
+                if ($driver === 'sqlite') {
+                    $rows = $pdo->query("PRAGMA table_info({$table})")->fetchAll(\PDO::FETCH_ASSOC);
+                    $actualCols = array_map(static fn(array $r): string => (string) $r['name'], $rows);
+                } else {
+                    $rows = $pdo->query("SHOW COLUMNS FROM `{$table}`")->fetchAll(\PDO::FETCH_ASSOC);
+                    $actualCols = array_map(static fn(array $r): string => (string) $r['Field'], $rows);
+                }
+            } catch (\Throwable $e) {
+                $actualCols = [];
+            }
+
+            if (empty($actualCols)) {
+                $missing[] = "tabla:{$table}";
+                continue;
+            }
+            foreach ($neededCols as $col) {
+                if (!in_array($col, $actualCols, true)) {
+                    $missing[] = "{$table}.{$col}";
+                }
+            }
+        }
+
+        // Verificar en MySQL/MariaDB que la PK de tools_billing_settings incluya (environment, setting_key)
+        if ($driver !== 'sqlite' && !in_array('tabla:tools_billing_settings', $missing, true)) {
+            try {
+                $pkRows = $pdo->query("SHOW INDEX FROM `tools_billing_settings` WHERE Key_name = 'PRIMARY'")->fetchAll(\PDO::FETCH_ASSOC);
+                if (count($pkRows) < 2) {
+                    $missing[] = 'tools_billing_settings.PRIMARY(environment,setting_key)';
+                }
+            } catch (\Throwable $e) {
+                $missing[] = 'tools_billing_settings.PRIMARY';
+            }
+        }
+
+        return [
+            'ready' => empty($missing),
+            'missing' => $missing,
+        ];
+    }
+
+    /**
+     * Migración explícita e idempotente compatible con MySQL 8.0+, MariaDB 10.x y SQLite.
+     * Solo se invoca por acción explícita de administrador (POST /tools/admin/billing/migrate), CLI o tests;
+     * NUNCA se ejecuta implícitamente en tráfico público ni webhooks.
+     *
+     * @return array{applied: string[], status: array{ready: bool, missing: string[]}}
+     */
+    public static function migrateSchema(\PDO $pdo): array
+    {
+        $driver = (string) $pdo->getAttribute(\PDO::ATTR_DRIVER_NAME);
+        $applied = [];
 
         if ($driver === 'sqlite') {
             $pdo->exec("CREATE TABLE IF NOT EXISTS tools_billing_settings (
@@ -78,19 +142,238 @@ class BillingWebhookController
                 processed_at      TEXT NULL,
                 UNIQUE (environment, provider, event_id)
             )");
-            return;
+            $applied[] = 'sqlite_schema';
+            return ['applied' => $applied, 'status' => self::inspectSchemaStatus($pdo)];
         }
 
-        $sqlFile = dirname(__DIR__, 2) . '/migrations/migration_037_tools_billing_production_hardening.sql';
-        if (is_file($sqlFile)) {
-            $sql = (string) file_get_contents($sqlFile);
-            foreach (explode(';', $sql) as $stmt) {
-                $trimmed = trim($stmt);
-                if ($trimmed !== '' && !str_starts_with($trimmed, '--')) {
-                    $pdo->exec($trimmed);
-                }
+        // 1. Asegurar tablas base de Tools si aún no fueron creadas en esta instalación MySQL/MariaDB
+        $pdo->exec("CREATE TABLE IF NOT EXISTS tools_accounts (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            email VARCHAR(190) NOT NULL,
+            environment ENUM('production', 'staging') NOT NULL DEFAULT 'production',
+            name VARCHAR(120) NOT NULL DEFAULT 'Usuario Tools',
+            password_hash VARCHAR(255) NULL,
+            app_user_id BIGINT UNSIGNED NULL,
+            business_id BIGINT UNSIGNED NULL,
+            is_active TINYINT(1) NOT NULL DEFAULT 1,
+            expires_at DATETIME NULL,
+            last_login_at DATETIME NULL,
+            activation_token VARCHAR(128) NULL,
+            activation_token_expires_at DATETIME NULL,
+            subscription_status VARCHAR(32) NOT NULL DEFAULT 'none',
+            subscription_plan VARCHAR(64) NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            UNIQUE KEY uq_tools_accounts_email_env (email, environment)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+        $pdo->exec("CREATE TABLE IF NOT EXISTS tools_workspaces (
+            account_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+            workspace_json LONGTEXT NOT NULL,
+            schema_version INT UNSIGNED NOT NULL DEFAULT 1,
+            version INT UNSIGNED NOT NULL DEFAULT 1,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+        $pdo->exec("CREATE TABLE IF NOT EXISTS tools_workspace_backups (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            account_id BIGINT UNSIGNED NOT NULL,
+            version INT UNSIGNED NOT NULL DEFAULT 1,
+            workspace_json LONGTEXT NOT NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_tools_ws_backups_account (account_id, id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+        $pdo->exec("CREATE TABLE IF NOT EXISTS tools_login_attempts (
+            email_hash CHAR(64) NOT NULL,
+            ip_hash CHAR(64) NOT NULL,
+            attempts INT UNSIGNED NOT NULL DEFAULT 1,
+            window_started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (email_hash, ip_hash)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+        // 2. Crear tablas de facturación 037 si no existen
+        $pdo->exec("CREATE TABLE IF NOT EXISTS tools_billing_settings (
+            environment   ENUM('production', 'staging') NOT NULL DEFAULT 'production',
+            setting_key   VARCHAR(96) NOT NULL,
+            setting_value TEXT NULL,
+            updated_at    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            PRIMARY KEY (environment, setting_key)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+        $pdo->exec("CREATE TABLE IF NOT EXISTS tools_checkout_sessions (
+            session_id              VARCHAR(64) NOT NULL PRIMARY KEY,
+            environment             ENUM('production', 'staging') NOT NULL,
+            provider                VARCHAR(32) NOT NULL,
+            expected_email          VARCHAR(190) NOT NULL,
+            price_or_plan_id        VARCHAR(128) NOT NULL,
+            status                  VARCHAR(32) NOT NULL DEFAULT 'created',
+            provider_transaction_id VARCHAR(128) NULL,
+            verified_email          VARCHAR(190) NULL,
+            expires_at              DATETIME NOT NULL,
+            created_at              TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at              TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            KEY idx_tcs_env_email (environment, expected_email),
+            KEY idx_tcs_expires (expires_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+        $pdo->exec("CREATE TABLE IF NOT EXISTS tools_subscriptions (
+            id                        BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            tools_account_id          BIGINT UNSIGNED NOT NULL,
+            environment               ENUM('production', 'staging') NOT NULL DEFAULT 'production',
+            provider                  VARCHAR(32) NOT NULL,
+            provider_customer_id      VARCHAR(128) NULL,
+            provider_subscription_id  VARCHAR(128) NOT NULL,
+            provider_price_or_plan_id VARCHAR(128) NULL,
+            plan                      VARCHAR(32) NOT NULL DEFAULT 'monthly',
+            status                    VARCHAR(32) NOT NULL DEFAULT 'active',
+            current_period_end        DATETIME NULL,
+            grace_until               DATETIME NULL,
+            last_event_occurred_at    DATETIME NULL,
+            last_event_id             VARCHAR(128) NULL,
+            summary_json              TEXT NULL,
+            created_at                TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at                TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            UNIQUE KEY uq_env_provider_sub (environment, provider, provider_subscription_id),
+            KEY idx_ts_account (tools_account_id),
+            KEY idx_ts_env_status (environment, provider, status)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+        $pdo->exec("CREATE TABLE IF NOT EXISTS billing_webhook_events (
+            id                BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            environment       ENUM('production', 'staging') NOT NULL DEFAULT 'production',
+            provider          VARCHAR(32) NOT NULL,
+            event_id          VARCHAR(128) NOT NULL,
+            event_type        VARCHAR(64) NOT NULL,
+            occurred_at       DATETIME NULL,
+            processing_status VARCHAR(32) NOT NULL DEFAULT 'received',
+            status_reason     VARCHAR(255) NULL,
+            minimal_meta_json TEXT NULL,
+            received_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            processed_at      DATETIME NULL,
+            UNIQUE KEY uq_env_provider_event (environment, provider, event_id),
+            KEY idx_bwe_env_status (environment, processing_status, received_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+        // Helper compatible con MySQL 8.0 y MariaDB (sin sintaxis exclusiva ADD COLUMN IF NOT EXISTS)
+        $getCols = static function (string $table) use ($pdo): array {
+            $rows = $pdo->query("SHOW COLUMNS FROM `{$table}`")->fetchAll(\PDO::FETCH_ASSOC);
+            $map = [];
+            foreach ($rows as $r) {
+                $map[(string) $r['Field']] = $r;
+            }
+            return $map;
+        };
+        $getIndexes = static function (string $table) use ($pdo): array {
+            $rows = $pdo->query("SHOW INDEX FROM `{$table}`")->fetchAll(\PDO::FETCH_ASSOC);
+            $byKey = [];
+            foreach ($rows as $r) {
+                $byKey[(string) $r['Key_name']][] = (string) $r['Column_name'];
+            }
+            return $byKey;
+        };
+
+        // 3. Actualizar columnas e índices de tools_accounts
+        $accCols = $getCols('tools_accounts');
+        if (isset($accCols['password_hash']) && strtoupper((string) ($accCols['password_hash']['Null'] ?? 'YES')) === 'NO') {
+            $pdo->exec('ALTER TABLE `tools_accounts` MODIFY COLUMN `password_hash` VARCHAR(255) NULL');
+            $applied[] = 'tools_accounts.password_hash_nullable';
+        }
+        foreach ([
+            'environment' => "ALTER TABLE `tools_accounts` ADD COLUMN `environment` ENUM('production', 'staging') NOT NULL DEFAULT 'production' AFTER `email`",
+            'app_user_id' => 'ALTER TABLE `tools_accounts` ADD COLUMN `app_user_id` BIGINT UNSIGNED NULL',
+            'business_id' => 'ALTER TABLE `tools_accounts` ADD COLUMN `business_id` BIGINT UNSIGNED NULL',
+            'activation_token' => 'ALTER TABLE `tools_accounts` ADD COLUMN `activation_token` VARCHAR(128) NULL',
+            'activation_token_expires_at' => 'ALTER TABLE `tools_accounts` ADD COLUMN `activation_token_expires_at` DATETIME NULL',
+            'subscription_status' => "ALTER TABLE `tools_accounts` ADD COLUMN `subscription_status` VARCHAR(32) NOT NULL DEFAULT 'none'",
+            'subscription_plan' => 'ALTER TABLE `tools_accounts` ADD COLUMN `subscription_plan` VARCHAR(64) NULL',
+        ] as $colName => $sql) {
+            if (!isset($accCols[$colName])) {
+                $pdo->exec($sql);
+                $applied[] = "tools_accounts.{$colName}";
             }
         }
+        $accIdx = $getIndexes('tools_accounts');
+        if (isset($accIdx['uq_tools_accounts_email'])) {
+            $pdo->exec('ALTER TABLE `tools_accounts` DROP INDEX `uq_tools_accounts_email`');
+            $applied[] = 'drop_uq_tools_accounts_email';
+        }
+        if (!isset($accIdx['uq_tools_accounts_email_env']) && !isset($accIdx['uq_tools_accounts_email_environment'])) {
+            $pdo->exec('ALTER TABLE `tools_accounts` ADD UNIQUE KEY `uq_tools_accounts_email_env` (`email`, `environment`)');
+            $applied[] = 'add_uq_tools_accounts_email_env';
+        }
+
+        // 4. Actualizar tools_billing_settings si provenía de esquema anterior sin columna environment en PRIMARY KEY
+        $bsCols = $getCols('tools_billing_settings');
+        if (!isset($bsCols['environment'])) {
+            $pdo->exec("ALTER TABLE `tools_billing_settings` ADD COLUMN `environment` ENUM('production', 'staging') NOT NULL DEFAULT 'production' FIRST");
+            $applied[] = 'tools_billing_settings.environment';
+        }
+        // Limpiar cualquier clave secreta histórica que nunca debe residir en BD
+        $pdo->exec("DELETE FROM `tools_billing_settings` WHERE `setting_key` IN ('paddle_webhook_secret','paddle_api_key','mercadopago_access_token','mercadopago_webhook_secret','lemonsqueezy_webhook_secret')");
+
+        $bsIdx = $getIndexes('tools_billing_settings');
+        if (!isset($bsIdx['PRIMARY']) || count($bsIdx['PRIMARY']) < 2) {
+            $pdo->exec('ALTER TABLE `tools_billing_settings` DROP PRIMARY KEY, ADD PRIMARY KEY (`environment`, `setting_key`)');
+            $applied[] = 'tools_billing_settings.PRIMARY(environment,setting_key)';
+        }
+
+        // 5. Actualizar tools_subscriptions si provenía de esquema anterior
+        $subCols = $getCols('tools_subscriptions');
+        foreach ([
+            'environment' => "ALTER TABLE `tools_subscriptions` ADD COLUMN `environment` ENUM('production', 'staging') NOT NULL DEFAULT 'production' AFTER `tools_account_id`",
+            'provider_price_or_plan_id' => 'ALTER TABLE `tools_subscriptions` ADD COLUMN `provider_price_or_plan_id` VARCHAR(128) NULL AFTER `provider_subscription_id`',
+            'grace_until' => 'ALTER TABLE `tools_subscriptions` ADD COLUMN `grace_until` DATETIME NULL AFTER `current_period_end`',
+            'last_event_occurred_at' => 'ALTER TABLE `tools_subscriptions` ADD COLUMN `last_event_occurred_at` DATETIME NULL AFTER `grace_until`',
+            'last_event_id' => 'ALTER TABLE `tools_subscriptions` ADD COLUMN `last_event_id` VARCHAR(128) NULL AFTER `last_event_occurred_at`',
+            'summary_json' => 'ALTER TABLE `tools_subscriptions` ADD COLUMN `summary_json` TEXT NULL AFTER `last_event_id`',
+        ] as $colName => $sql) {
+            if (!isset($subCols[$colName])) {
+                $pdo->exec($sql);
+                $applied[] = "tools_subscriptions.{$colName}";
+            }
+        }
+        $subIdx = $getIndexes('tools_subscriptions');
+        if (!isset($subIdx['uq_env_provider_sub'])) {
+            $pdo->exec('ALTER TABLE `tools_subscriptions` ADD UNIQUE KEY `uq_env_provider_sub` (`environment`, `provider`, `provider_subscription_id`)');
+            $applied[] = 'tools_subscriptions.uq_env_provider_sub';
+        }
+        if (isset($subIdx['uq_provider_sub'])) {
+            $pdo->exec('ALTER TABLE `tools_subscriptions` DROP INDEX `uq_provider_sub`');
+            $applied[] = 'drop_uq_provider_sub';
+        }
+
+        // 6. Actualizar billing_webhook_events si provenía de esquema anterior
+        $evCols = $getCols('billing_webhook_events');
+        foreach ([
+            'environment' => "ALTER TABLE `billing_webhook_events` ADD COLUMN `environment` ENUM('production', 'staging') NOT NULL DEFAULT 'production' AFTER `id`",
+            'occurred_at' => 'ALTER TABLE `billing_webhook_events` ADD COLUMN `occurred_at` DATETIME NULL AFTER `event_type`',
+            'processing_status' => "ALTER TABLE `billing_webhook_events` ADD COLUMN `processing_status` VARCHAR(32) NOT NULL DEFAULT 'received' AFTER `occurred_at`",
+            'status_reason' => 'ALTER TABLE `billing_webhook_events` ADD COLUMN `status_reason` VARCHAR(255) NULL AFTER `processing_status`',
+            'minimal_meta_json' => 'ALTER TABLE `billing_webhook_events` ADD COLUMN `minimal_meta_json` TEXT NULL AFTER `status_reason`',
+            'received_at' => 'ALTER TABLE `billing_webhook_events` ADD COLUMN `received_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP AFTER `minimal_meta_json`',
+        ] as $colName => $sql) {
+            if (!isset($evCols[$colName])) {
+                $pdo->exec($sql);
+                $applied[] = "billing_webhook_events.{$colName}";
+            }
+        }
+        $pdo->exec('ALTER TABLE `billing_webhook_events` MODIFY COLUMN `processed_at` DATETIME NULL');
+
+        $evIdx = $getIndexes('billing_webhook_events');
+        if (!isset($evIdx['uq_env_provider_event'])) {
+            $pdo->exec('ALTER TABLE `billing_webhook_events` ADD UNIQUE KEY `uq_env_provider_event` (`environment`, `provider`, `event_id`)');
+            $applied[] = 'billing_webhook_events.uq_env_provider_event';
+        }
+        if (isset($evIdx['uq_provider_event'])) {
+            $pdo->exec('ALTER TABLE `billing_webhook_events` DROP INDEX `uq_provider_event`');
+            $applied[] = 'drop_uq_provider_event';
+        }
+
+        return [
+            'applied' => $applied,
+            'status' => self::inspectSchemaStatus($pdo),
+        ];
     }
 
     /**
@@ -228,14 +511,18 @@ class BillingWebhookController
             'support_email' => (string) ($toolsCfg['support_email'] ?? 'soporte@pizzalog.net'),
         ];
 
-        $stmt = $pdo->prepare('SELECT setting_key, setting_value FROM tools_billing_settings WHERE environment = ?');
-        $stmt->execute([$env]);
-        $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
-        foreach ($rows as $row) {
-            $k = (string) ($row['setting_key'] ?? '');
-            if ($k !== '' && array_key_exists($k, $defaults) && $row['setting_value'] !== null) {
-                $defaults[$k] = (string) $row['setting_value'];
+        try {
+            $stmt = $pdo->prepare('SELECT setting_key, setting_value FROM tools_billing_settings WHERE environment = ?');
+            $stmt->execute([$env]);
+            $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+            foreach ($rows as $row) {
+                $k = (string) ($row['setting_key'] ?? '');
+                if ($k !== '' && array_key_exists($k, $defaults) && $row['setting_value'] !== null) {
+                    $defaults[$k] = (string) $row['setting_value'];
+                }
             }
+        } catch (\Throwable $e) {
+            // Si aún no se ejecutó la Migración 037, devolver defaults seguros (checkout_ready = false) sin lanzar HTTP 500
         }
 
         if ($defaults['mercadopago_monthly_plan_id'] === '' && $defaults['mercadopago_monthly_url'] !== '') {

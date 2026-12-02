@@ -7,6 +7,10 @@ interface BillingConfigResponse {
   environment: 'staging' | 'production';
   environment_badge: string;
   paddle_target_environment: 'sandbox' | 'production';
+  schema_status?: {
+    ready: boolean;
+    missing: string[];
+  };
   webhook_urls: {
     paddle: string;
     mercadopago: string;
@@ -200,19 +204,53 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
     }
   };
 
+  const [migratingSchema, setMigratingSchema] = useState(false);
+
   const loadAll = async (tokenToUse: string) => {
     setLoadingData(true);
     try {
-      const [cfgData, ovData] = await Promise.all([
+      const [cfgRes, ovRes] = await Promise.allSettled([
         adminApi<BillingConfigResponse>('/tools/admin/billing/config', tokenToUse),
         adminApi<BillingOverviewResponse>('/tools/admin/billing/overview', tokenToUse),
       ]);
-      hydrateForm(cfgData);
-      setOverview(ovData);
-    } catch (err) {
-      setBanner({ kind: 'err', text: err instanceof Error ? err.message : 'No se pudo cargar la consola de pagos' });
+      if (cfgRes.status === 'fulfilled') {
+        hydrateForm(cfgRes.value);
+      }
+      if (ovRes.status === 'fulfilled') {
+        setOverview(ovRes.value);
+      }
+      if (cfgRes.status === 'rejected' || ovRes.status === 'rejected') {
+        const firstErr = cfgRes.status === 'rejected' ? cfgRes.reason : (ovRes.status === 'rejected' ? ovRes.reason : null);
+        setBanner({ kind: 'err', text: firstErr instanceof Error ? firstErr.message : 'No se pudo cargar parte de la consola de pagos' });
+      } else {
+        setBanner(null);
+      }
     } finally {
       setLoadingData(false);
+    }
+  };
+
+  const handleRunMigration = async () => {
+    if (!adminToken) return;
+    setMigratingSchema(true);
+    setBanner(null);
+    try {
+      const res = await adminApi<{ migrated: boolean; applied: string[]; config: BillingConfigResponse }>(
+        '/tools/admin/billing/migrate',
+        adminToken,
+        { method: 'POST', body: JSON.stringify({}) }
+      );
+      hydrateForm(res.config);
+      const ov = await adminApi<BillingOverviewResponse>('/tools/admin/billing/overview', adminToken);
+      setOverview(ov);
+      setBanner({
+        kind: 'ok',
+        text: `Migración 037 aplicada correctamente (${res.applied.length} ajuste(s) ejecutado(s)). El esquema ya está listo.`,
+      });
+    } catch (err) {
+      setBanner({ kind: 'err', text: err instanceof Error ? err.message : 'No se pudo ejecutar la Migración 037' });
+    } finally {
+      setMigratingSchema(false);
     }
   };
 
@@ -521,6 +559,32 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
             </button>
           </div>
         </header>
+
+        {/* Aviso y botón explícito de Migración 037 cuando faltan tablas/columnas en el servidor */}
+        {cfg && cfg.schema_status && !cfg.schema_status.ready && (
+          <div style={{ marginBottom: 16, padding: '16px 20px', borderRadius: 12, background: '#fffbeb', border: '2px solid #d97706', color: '#78350f', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+            <div style={{ flex: 1, minWidth: 260 }}>
+              <div style={{ fontWeight: 800, fontSize: '0.96rem', marginBottom: 4 }}>
+                🗄️ Actualización de base de datos pendiente (Migración 037)
+              </div>
+              <div style={{ fontSize: '0.83rem', lineHeight: 1.5 }}>
+                Por seguridad, la API ya no ejecuta <code>CREATE/ALTER TABLE</code> automáticamente durante peticiones públicas. Aplicá la migración explícita idempotente acá para habilitar las tablas y columnas de pagos:
+                <div style={{ marginTop: 4, fontFamily: 'monospace', fontSize: '0.75rem' }}>
+                  Pendiente: {cfg.schema_status.missing.slice(0, 6).join(', ')}{cfg.schema_status.missing.length > 6 ? '…' : ''}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn--primary"
+              onClick={handleRunMigration}
+              disabled={migratingSchema}
+              style={{ padding: '10px 16px', fontWeight: 700 }}
+            >
+              {migratingSchema ? 'Ejecutando migración…' : '⚡ Aplicar Migración 037 ahora'}
+            </button>
+          </div>
+        )}
 
         {/* Alerta P0.4.6 si existen eventos en needs_review */}
         {overview && overview.stats.needs_review_count > 0 && (

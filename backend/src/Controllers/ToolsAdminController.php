@@ -41,6 +41,7 @@ class ToolsAdminController
 
     public static function buildConfigPayload(\PDO $pdo, string $env): array
     {
+        $schemaStatus = BillingWebhookController::inspectSchemaStatus($pdo);
         $s = BillingWebhookController::getBillingSettings($pdo, $env);
         $secrets = BillingWebhookController::getPrivateSecrets($env);
         $readiness = BillingWebhookController::computeProviderReadiness($s, $secrets, $env);
@@ -50,6 +51,7 @@ class ToolsAdminController
             'environment' => $env,
             'environment_badge' => $env === 'staging' ? 'STAGING / PRUEBAS' : 'PRODUCCIÓN / COBROS REALES',
             'paddle_target_environment' => $env === 'staging' ? 'sandbox' : 'production',
+            'schema_status' => $schemaStatus,
             'webhook_urls' => [
                 'paddle' => "{$apiBase}/billing/webhook/paddle",
                 'mercadopago' => "{$apiBase}/billing/webhook/mercadopago",
@@ -108,6 +110,29 @@ class ToolsAdminController
     }
 
     /**
+     * POST /tools/admin/billing/migrate
+     * Ejecuta explícitamente la Migración 037 (idempotente) por acción directa del administrador.
+     */
+    public function migrateBillingSchema(Request $req): void
+    {
+        $pdo = Database::pdo();
+        $env = BillingWebhookController::resolveServerEnvironment();
+        try {
+            $migrationResult = BillingWebhookController::migrateSchema($pdo);
+            $adminUserId = (int) ($req->auth['user_id'] ?? ($req->auth['sub'] ?? 0));
+            error_log("[pizzalog-tools-admin] Migration 037 executed env={$env} admin_user_id={$adminUserId} changes=" . count($migrationResult['applied']));
+            Response::ok([
+                'migrated' => true,
+                'applied' => $migrationResult['applied'],
+                'config' => self::buildConfigPayload($pdo, $env),
+            ]);
+        } catch (\Throwable $e) {
+            error_log("[pizzalog-tools-admin] Migration 037 failed env={$env} code=" . $e->getCode() . ' msg=' . $e->getMessage());
+            Response::error('No se pudo completar la migración de esquema (código ' . $e->getCode() . '). Verificá permisos DDL del usuario MySQL.', 500);
+        }
+    }
+
+    /**
      * POST /tools/admin/billing/config
      * Guarda exclusivamente parámetros públicos NO secretos del entorno actual del servidor.
      */
@@ -125,6 +150,10 @@ class ToolsAdminController
         }
 
         $pdo = Database::pdo();
+        $schemaStatus = BillingWebhookController::inspectSchemaStatus($pdo);
+        if (!$schemaStatus['ready']) {
+            Response::error('Primero ejecutá la Migración 037 desde el cartel superior antes de guardar la configuración.', 409);
+        }
         $env = BillingWebhookController::resolveServerEnvironment();
         $prev = BillingWebhookController::getBillingSettings($pdo, $env);
 
@@ -236,6 +265,25 @@ class ToolsAdminController
     {
         $pdo = Database::pdo();
         $env = BillingWebhookController::resolveServerEnvironment();
+        $schemaStatus = BillingWebhookController::inspectSchemaStatus($pdo);
+
+        if (!$schemaStatus['ready']) {
+            Response::ok([
+                'environment' => $env,
+                'schema_ready' => false,
+                'schema_missing' => $schemaStatus['missing'],
+                'stats' => [
+                    'total_accounts' => 0,
+                    'active_accounts' => 0,
+                    'paddle_active' => 0,
+                    'mercadopago_active' => 0,
+                    'webhook_events_total' => 0,
+                    'needs_review_count' => 0,
+                ],
+                'accounts' => [],
+                'events' => [],
+            ]);
+        }
 
         $cntStmt = $pdo->prepare('SELECT COUNT(*) FROM tools_accounts WHERE environment = ?');
         $cntStmt->execute([$env]);

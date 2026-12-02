@@ -156,6 +156,7 @@ test('Pizzalog Tools — Cierre de producción del panel de pagos y webhooks (P0
     for (const adminRoute of [
       '/tools/admin/accounts',
       '/tools/admin/billing/config',
+      '/tools/admin/billing/migrate',
       '/tools/admin/billing/overview',
       '/tools/admin/billing/test-webhook',
       '/tools/admin/billing/reconcile',

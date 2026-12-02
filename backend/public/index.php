@@ -90,6 +90,7 @@ $router->post('/tools/sync/apply', [ToolsSyncController::class, 'apply'], [$tool
 $router->post('/tools/admin/accounts', [ToolsAdminController::class, 'createAccount'], [$auth, $admin]);
 $router->get('/tools/admin/billing/config', [ToolsAdminController::class, 'getBillingConfig'], [$auth, $admin]);
 $router->post('/tools/admin/billing/config', [ToolsAdminController::class, 'saveBillingConfig'], [$auth, $admin]);
+$router->post('/tools/admin/billing/migrate', [ToolsAdminController::class, 'migrateBillingSchema'], [$auth, $admin]);
 $router->get('/tools/admin/billing/overview', [ToolsAdminController::class, 'billingOverview'], [$auth, $admin]);
 $router->post('/tools/admin/billing/test-webhook', [ToolsAdminController::class, 'testWebhook'], [$auth, $admin]);
 $router->post('/tools/admin/billing/reconcile', [ToolsAdminController::class, 'reconcile'], [$auth, $admin]);
