@@ -1,7 +1,7 @@
 <?php
 /**
- * Copiá este archivo a config/config.php y completá los valores reales.
- * config/config.php está en .gitignore y NUNCA se sube al repositorio.
+ * Copiá este archivo a config/config.php (o config/config.local.php) y completá los valores reales.
+ * config/config.php y config/config.local.php están en .gitignore y NUNCA se suben al repositorio.
  */
 
 return [
@@ -29,8 +29,8 @@ return [
     'deepseek' => [
         'api_key'  => '',                                       // key de platform.deepseek.com
         'base_url' => 'https://api.deepseek.com/chat/completions',
-        'model'    => 'deepseek-v4-flash',                      // el más barato; ideal para extracción
-        'timeout'  => 8,                                        // segundos
+        'model'    => 'deepseek-v4-flash',
+        'timeout'  => 8,
     ],
 
     // Facturación electrónica (ARCA). 'stub' simula sin emitir nada real;
@@ -49,18 +49,28 @@ return [
         'from_name'  => 'Pizzalog Tools',
     ],
 
-    // Cobros y suscripciones automáticas (Mercado Pago para Argentina/Latam).
-    'mercadopago' => [
-        'access_token'   => '',               // Access Token de producción o test
-        'webhook_secret' => '',
+    // Cobros internacionales de Pizzalog Tools: Paddle Billing v2 (USD 18.99/mes).
+    // En producción usar claves Live (pdl_live_apikey_..., pdl_ntfset_...) o variables de entorno PADDLE_API_KEY / PADDLE_WEBHOOK_SECRET.
+    // En staging usar exclusivamente claves Sandbox (pdl_sdbx_apikey_..., pdl_ntfset_...).
+    'paddle' => [
+        'api_key'        => getenv('PADDLE_API_KEY') ?: '',
+        'webhook_secret' => getenv('PADDLE_WEBHOOK_SECRET') ?: '',
     ],
 
-    // Cobros y suscripciones automáticas (LemonSqueezy para internacional).
+    // Cobros nacionales en Argentina de Pizzalog Tools: Mercado Pago (plan mensual en ARS).
+    // Definir exclusivamente en el entorno privado del servidor (MP_ACCESS_TOKEN y MP_WEBHOOK_SECRET).
+    'mercadopago' => [
+        'access_token'   => getenv('MP_ACCESS_TOKEN') ?: '',
+        'webhook_secret' => getenv('MP_WEBHOOK_SECRET') ?: '',
+    ],
+
+    // Compatibilidad pasiva solo para suscripciones históricas previas (no usar para nuevos cobros).
     'lemonsqueezy' => [
-        'webhook_secret' => '',               // Webhook Signing Secret de LemonSqueezy
+        'webhook_secret' => getenv('LEMONSQUEEZY_WEBHOOK_SECRET') ?: '',
     ],
 
     'tools' => [
+        // 'staging' en api-staging.pizzalog.net; 'production' en api.pizzalog.net
         'env' => getenv('PIZZALOG_TOOLS_ENV') ?: 'production',
         'url' => getenv('PIZZALOG_TOOLS_URL') ?: 'https://tools.pizzalog.net',
         'staging_url' => getenv('PIZZALOG_TOOLS_STAGING_URL') ?: 'https://tools-staging.pizzalog.net',
@@ -69,22 +79,21 @@ return [
     ],
 
     'cors' => [
-        // Orígenes autorizados a consumir la API.
         'allowed_origins' => [
             'https://tools.pizzalog.net',
             'https://tools-staging.pizzalog.net',
             'https://staging-tools.pizzalog.net',
             'https://staging.pizzalog.net',
             'https://app-staging.pizzalog.net',
-            'https://app.pizzalog.net',    // panel de administración / TPV web
-            'https://pizzalog.net',        // La Carta pública (pizzalog.net/{slug})
-            'http://localhost:5173',       // desarrollo local panel (Vite)
-            'http://localhost:5174',       // desarrollo local TPV (Vite)
-            'http://localhost:5175',       // desarrollo local carta (Vite)
-            'http://localhost:5176',       // desarrollo local Pizzalog Tools (Vite)
-            'http://localhost',            // app Android (Capacitor)
-            'https://localhost',           // app Android (Capacitor, scheme https)
-            'capacitor://localhost',       // app Android (Capacitor, scheme nativo)
+            'https://app.pizzalog.net',
+            'https://pizzalog.net',
+            'http://localhost:5173',
+            'http://localhost:5174',
+            'http://localhost:5175',
+            'http://localhost:5176',
+            'http://localhost',
+            'https://localhost',
+            'capacitor://localhost',
         ],
     ],
 ];

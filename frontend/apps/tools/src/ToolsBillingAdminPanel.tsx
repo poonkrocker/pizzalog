@@ -4,10 +4,12 @@ import { parseToolsJsonResponse, toolsFetch } from './ToolsAuthGate';
 const ADMIN_TOKEN_KEY = 'pizzalog_tools_admin_token';
 
 interface BillingConfigResponse {
+  environment: 'staging' | 'production';
+  environment_badge: string;
+  paddle_target_environment: 'sandbox' | 'production';
   webhook_urls: {
     paddle: string;
     mercadopago: string;
-    lemonsqueezy_legacy: string;
   };
   recommended_events: {
     paddle: string[];
@@ -15,49 +17,57 @@ interface BillingConfigResponse {
   };
   settings: {
     paddle_enabled: boolean;
-    paddle_environment: 'production' | 'sandbox';
     paddle_client_token: string;
     paddle_monthly_price_id: string;
-    paddle_yearly_price_id: string;
-    paddle_monthly_checkout_url: string;
-    paddle_yearly_checkout_url: string;
-    has_paddle_webhook_secret: boolean;
-    paddle_webhook_secret_masked: string;
-    has_paddle_api_key: boolean;
-    paddle_api_key_masked: string;
+    paddle_monthly_price_usd: string;
+    paddle_external_validated_at: string | null;
 
     mercadopago_enabled: boolean;
     mercadopago_monthly_url: string;
-    mercadopago_yearly_url: string;
     mercadopago_monthly_plan_id: string;
-    mercadopago_yearly_plan_id: string;
-    has_mercadopago_access_token: boolean;
-    mercadopago_access_token_masked: string;
-    has_mercadopago_webhook_secret: boolean;
-    mercadopago_webhook_secret_masked: string;
+    mercadopago_monthly_price_ars: string;
+    mercadopago_external_validated_at: string | null;
 
     tools_public_url: string;
     whatsapp_phone: string;
     support_email: string;
   };
+  server_secrets_status: {
+    paddle_api_key_configured: boolean;
+    paddle_webhook_secret_configured: boolean;
+    paddle_secret_env_valid: boolean;
+    paddle_secret_env_error: string | null;
+    mp_access_token_configured: boolean;
+    mp_webhook_secret_configured: boolean;
+    mp_secret_env_valid: boolean;
+    mp_secret_env_error: string | null;
+  };
   checklist: {
-    paddle_checkout_configured: boolean;
-    paddle_mode: 'overlay_v2' | 'payment_links' | 'unconfigured';
-    paddle_secret_configured: boolean;
-    paddle_ready: boolean;
-    mercadopago_checkout_configured: boolean;
-    mercadopago_token_configured: boolean;
-    mercadopago_ready: boolean;
+    paddle_token_valid: boolean;
+    paddle_price_valid: boolean;
+    paddle_secrets_configured: boolean;
+    paddle_config_loaded: boolean;
+    paddle_external_validated: boolean;
+    paddle_checkout_ready: boolean;
+
+    mercadopago_url_valid: boolean;
+    mercadopago_price_valid: boolean;
+    mercadopago_secrets_configured: boolean;
+    mercadopago_config_loaded: boolean;
+    mercadopago_external_validated: boolean;
+    mercadopago_checkout_ready: boolean;
   };
 }
 
 interface BillingOverviewResponse {
+  environment: 'staging' | 'production';
   stats: {
     total_accounts: number;
     active_accounts: number;
     paddle_active: number;
     mercadopago_active: number;
     webhook_events_total: number;
+    needs_review_count: number;
   };
   accounts: Array<{
     account_id: number;
@@ -70,45 +80,41 @@ interface BillingOverviewResponse {
     has_pending_activation: boolean;
     provider: string;
     provider_subscription_id: string | null;
+    provider_price_or_plan_id: string | null;
     plan: string | null;
     sub_status: string | null;
     current_period_end: string | null;
+    grace_until: string | null;
   }>;
   events: Array<{
     id: number;
     provider: string;
     event_id: string;
     event_type: string;
+    occurred_at: string | null;
+    processing_status: string;
+    status_reason: string | null;
     processed_at: string;
-    summary_email: string;
-    summary_plan: string;
   }>;
 }
 
 interface WebhookSimResult {
+  environment: 'staging' | 'production';
   provider: 'paddle' | 'mercadopago';
   mode: 'dry_run' | 'execute';
   signature_configured: boolean;
   signature_verified: boolean;
   access_token_configured?: boolean;
-  resolved: {
-    event_type: string;
-    email: string;
-    plan: string;
-    matched_by: string;
-    status: string;
-    period_end: string;
-    action: string;
-  };
+  configured_price_or_plan_id: string | null;
+  status: string;
   provisioned?: {
     account_id: number;
-    is_new: boolean;
-    activation_link?: string | null;
+    environment: string;
   } | null;
 }
 
 function extractMpPlanIdFromUrl(input: string): string {
-  const m = input.trim().match(/[?&]preapproval_plan_id=([a-zA-Z0-9_-]+)/);
+  const m = input.trim().match(/[?&]preapproval_plan_id=([a-zA-Z0-9_-]{8,64})/);
   return m ? m[1] : '';
 }
 
@@ -140,73 +146,58 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
   const [overview, setOverview] = useState<BillingOverviewResponse | null>(null);
   const [loadingData, setLoadingData] = useState(false);
   const [savingCfg, setSavingCfg] = useState(false);
+  const [reconciling, setReconciling] = useState(false);
   const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string>('');
 
-  // Editable form fields
-  const [paddleEnabled, setPaddleEnabled] = useState(true);
-  const [paddleEnv, setPaddleEnv] = useState<'production' | 'sandbox'>('production');
+  // Campos públicos no secretos por entorno
+  const [paddleEnabled, setPaddleEnabled] = useState(false);
   const [paddleClientToken, setPaddleClientToken] = useState('');
   const [paddleMonthlyPriceId, setPaddleMonthlyPriceId] = useState('');
-  const [paddleYearlyPriceId, setPaddleYearlyPriceId] = useState('');
-  const [paddleMonthlyUrl, setPaddleMonthlyUrl] = useState('');
-  const [paddleYearlyUrl, setPaddleYearlyUrl] = useState('');
-  const [paddleWebhookSecret, setPaddleWebhookSecret] = useState('');
-  const [paddleApiKey, setPaddleApiKey] = useState('');
 
-  const [mpEnabled, setMpEnabled] = useState(true);
+  const [mpEnabled, setMpEnabled] = useState(false);
   const [mpMonthlyUrl, setMpMonthlyUrl] = useState('');
-  const [mpYearlyUrl, setMpYearlyUrl] = useState('');
   const [mpMonthlyPlanId, setMpMonthlyPlanId] = useState('');
-  const [mpYearlyPlanId, setMpYearlyPlanId] = useState('');
-  const [mpAccessToken, setMpAccessToken] = useState('');
-  const [mpWebhookSecret, setMpWebhookSecret] = useState('');
+  const [mpMonthlyPriceArs, setMpMonthlyPriceArs] = useState('');
 
-  const [toolsPublicUrl, setToolsPublicUrl] = useState('https://tools.pizzalog.net');
+  const [toolsPublicUrl, setToolsPublicUrl] = useState('');
   const [whatsappPhone, setWhatsappPhone] = useState('5491100000000');
   const [supportEmail, setSupportEmail] = useState('soporte@pizzalog.net');
 
-  // Webhook simulator state
+  // Diagnóstico / Simulador
   const [simProvider, setSimProvider] = useState<'paddle' | 'mercadopago'>('paddle');
-  const [simPlan, setSimPlan] = useState<'monthly' | 'yearly'>('yearly');
   const [simEventKind, setSimEventKind] = useState<'purchase' | 'cancel'>('purchase');
   const [simMode, setSimMode] = useState<'dry_run' | 'execute'>('dry_run');
-  const [simEmail, setSimEmail] = useState('prueba.checkout@example.test');
-  const [simName, setSimName] = useState('Pizzería Prueba Webhook');
+  const [simEmail, setSimEmail] = useState('prueba.staging@example.test');
+  const [simName, setSimName] = useState('Pizzería Prueba Staging');
   const [runningSim, setRunningSim] = useState(false);
   const [simResult, setSimResult] = useState<WebhookSimResult | null>(null);
 
-  // Manual account creation & activation links
+  // Alta manual
   const [manualEmail, setManualEmail] = useState('');
   const [manualName, setManualName] = useState('');
   const [manualPassword, setManualPassword] = useState('');
   const [creatingManual, setCreatingManual] = useState(false);
-  const [generatedLink, setGeneratedLink] = useState<{ email: string; url: string } | null>(null);
 
   const hydrateForm = (data: BillingConfigResponse) => {
     setCfg(data);
     const s = data.settings;
     setPaddleEnabled(s.paddle_enabled);
-    setPaddleEnv(s.paddle_environment);
     setPaddleClientToken(s.paddle_client_token);
     setPaddleMonthlyPriceId(s.paddle_monthly_price_id);
-    setPaddleYearlyPriceId(s.paddle_yearly_price_id);
-    setPaddleMonthlyUrl(s.paddle_monthly_checkout_url);
-    setPaddleYearlyUrl(s.paddle_yearly_checkout_url);
-    setPaddleWebhookSecret('');
-    setPaddleApiKey('');
 
     setMpEnabled(s.mercadopago_enabled);
     setMpMonthlyUrl(s.mercadopago_monthly_url);
-    setMpYearlyUrl(s.mercadopago_yearly_url);
     setMpMonthlyPlanId(s.mercadopago_monthly_plan_id);
-    setMpYearlyPlanId(s.mercadopago_yearly_plan_id);
-    setMpAccessToken('');
-    setMpWebhookSecret('');
+    setMpMonthlyPriceArs(s.mercadopago_monthly_price_ars);
 
     setToolsPublicUrl(s.tools_public_url);
     setWhatsappPhone(s.whatsapp_phone);
     setSupportEmail(s.support_email);
+
+    if (data.environment === 'production') {
+      setSimMode('dry_run');
+    }
   };
 
   const loadAll = async (tokenToUse: string) => {
@@ -236,7 +227,7 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
         const me = await adminApi<{ user?: { name?: string; role?: string }; name?: string; role?: string }>('/auth/me', adminToken);
         const u = me.user ?? me;
         if (u.role !== 'admin') {
-          throw new Error('Tu usuario no tiene rol de administrador general (admin).');
+          throw new Error('Tu usuario no tiene rol admin.');
         }
         if (!cancelled) {
           setAdminName(u.name || 'Administrador');
@@ -269,7 +260,7 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
         throw new Error(payload?.error || 'Credenciales de administrador inválidas');
       }
       if (payload.data.user?.role && payload.data.user.role !== 'admin') {
-        throw new Error('Esta consola requiere una cuenta con rol admin.');
+        throw new Error('Esta consola requiere rol admin.');
       }
       try { sessionStorage.setItem(ADMIN_TOKEN_KEY, payload.data.token); } catch { /* ignore */ }
       setAdminName(payload.data.user?.name || loginUser.trim());
@@ -299,7 +290,7 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
     }
   };
 
-  const handleSaveConfig = async (e: FormEvent, clearSecretField?: string) => {
+  const handleSaveConfig = async (e: FormEvent) => {
     e.preventDefault();
     if (!adminToken) return;
     setSavingCfg(true);
@@ -309,31 +300,19 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
         method: 'POST',
         body: JSON.stringify({
           paddle_enabled: paddleEnabled,
-          paddle_environment: paddleEnv,
           paddle_client_token: paddleClientToken,
           paddle_monthly_price_id: paddleMonthlyPriceId,
-          paddle_yearly_price_id: paddleYearlyPriceId,
-          paddle_monthly_checkout_url: paddleMonthlyUrl,
-          paddle_yearly_checkout_url: paddleYearlyUrl,
-          paddle_webhook_secret: paddleWebhookSecret,
-          paddle_api_key: paddleApiKey,
-
           mercadopago_enabled: mpEnabled,
           mercadopago_monthly_url: mpMonthlyUrl,
-          mercadopago_yearly_url: mpYearlyUrl,
           mercadopago_monthly_plan_id: mpMonthlyPlanId,
-          mercadopago_yearly_plan_id: mpYearlyPlanId,
-          mercadopago_access_token: mpAccessToken,
-          mercadopago_webhook_secret: mpWebhookSecret,
-
+          mercadopago_monthly_price_ars: mpMonthlyPriceArs,
           tools_public_url: toolsPublicUrl,
           whatsapp_phone: whatsappPhone,
           support_email: supportEmail,
-          ...(clearSecretField ? { [`clear_${clearSecretField}`]: true } : {}),
         }),
       });
       hydrateForm(updated);
-      setBanner({ kind: 'ok', text: 'Configuración de checkouts y webhooks guardada correctamente.' });
+      setBanner({ kind: 'ok', text: `Configuración pública del entorno ${updated.environment.toUpperCase()} guardada correctamente.` });
     } catch (err) {
       setBanner({ kind: 'err', text: err instanceof Error ? err.message : 'Error al guardar configuración' });
     } finally {
@@ -351,46 +330,65 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
         method: 'POST',
         body: JSON.stringify({
           provider: simProvider,
-          plan: simPlan,
           event_kind: simEventKind,
-          mode: simMode,
+          mode: cfg?.environment === 'production' ? 'dry_run' : simMode,
           email: simEmail,
           name: simName,
         }),
       });
       setSimResult(res);
-      if (simMode === 'execute') {
+      if (simMode === 'execute' && cfg?.environment === 'staging') {
         const ov = await adminApi<BillingOverviewResponse>('/tools/admin/billing/overview', adminToken);
         setOverview(ov);
       }
     } catch (err) {
-      setBanner({ kind: 'err', text: err instanceof Error ? err.message : 'Falló la simulación de webhook' });
+      setBanner({ kind: 'err', text: err instanceof Error ? err.message : 'Falló el diagnóstico de webhook' });
     } finally {
       setRunningSim(false);
     }
   };
 
-  const handleGenerateActivation = async (accountId: number, sendEmail: boolean) => {
+  const handleReconcile = async () => {
+    if (!adminToken) return;
+    setReconciling(true);
+    setBanner(null);
+    try {
+      const res = await adminApi<{ checked: number; updated: number; errors: number }>('/tools/admin/billing/reconcile', adminToken, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setBanner({
+        kind: 'ok',
+        text: `Reconciliación completada: ${res.checked} suscripciones verificadas, ${res.updated} actualizadas, ${res.errors} errores.`,
+      });
+      const ov = await adminApi<BillingOverviewResponse>('/tools/admin/billing/overview', adminToken);
+      setOverview(ov);
+    } catch (err) {
+      setBanner({ kind: 'err', text: err instanceof Error ? err.message : 'Falló la reconciliación' });
+    } finally {
+      setReconciling(false);
+    }
+  };
+
+  const handleResendActivationEmail = async (accountId: number) => {
     if (!adminToken) return;
     try {
-      const res = await adminApi<{ email: string; activation_link: string; email_sent: boolean }>(
+      const res = await adminApi<{ email: string; email_sent: boolean }>(
         '/tools/admin/billing/resend-activation',
         adminToken,
         {
           method: 'POST',
-          body: JSON.stringify({ account_id: accountId, send_email: sendEmail }),
+          body: JSON.stringify({ account_id: accountId }),
         }
       );
-      setGeneratedLink({ email: res.email, url: res.activation_link });
-      await copyText(`act-${accountId}`, res.activation_link);
       setBanner({
-        kind: 'ok',
-        text: sendEmail
-          ? `Link de activación copiado y enviado por email a ${res.email}.`
-          : `Link de activación copiado al portapapeles para ${res.email}.`,
+        kind: res.email_sent ? 'ok' : 'err',
+        text: res.email_sent
+          ? `Email de activación enviado correctamente a ${res.email}.`
+          : `Se regeneró el token de activación para ${res.email}, pero el servidor SMTP no pudo despachar el correo.`,
       });
     } catch (err) {
-      setBanner({ kind: 'err', text: err instanceof Error ? err.message : 'No se pudo generar el link de activación' });
+      setBanner({ kind: 'err', text: err instanceof Error ? err.message : 'No se pudo reenviar el email de activación' });
     }
   };
 
@@ -406,13 +404,12 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
           email: manualEmail,
           name: manualName,
           password: manualPassword,
-          environment: 'production',
         }),
       });
       setManualEmail('');
       setManualName('');
       setManualPassword('');
-      setBanner({ kind: 'ok', text: 'Cuenta manual de Pizzalog Tools activada correctamente.' });
+      setBanner({ kind: 'ok', text: 'Cuenta manual activada en este entorno.' });
       const ov = await adminApi<BillingOverviewResponse>('/tools/admin/billing/overview', adminToken);
       setOverview(ov);
     } catch (err) {
@@ -439,26 +436,14 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
         <form className="tools-auth-card" style={{ maxWidth: 460 }} onSubmit={handleAdminLogin}>
           <div className="tools-auth-kicker">Pizzalog Tools · Consola de Pagos & Webhooks</div>
           <h1>Acceso Administrador</h1>
-          <p>Ingresá con tu usuario administrador de Pizzalog para vincular los checkouts de Paddle (internacional) y Mercado Pago (nacional) con tus webhooks.</p>
+          <p>Ingresá con tu cuenta administradora para gestionar el plan mensual de Paddle (USD 18.99) y Mercado Pago (ARS).</p>
           <label className="field">
             <span>Usuario o Email Administrador</span>
-            <input
-              type="text"
-              autoComplete="username"
-              required
-              value={loginUser}
-              onChange={(e) => setLoginUser(e.target.value)}
-            />
+            <input type="text" autoComplete="username" required value={loginUser} onChange={(e) => setLoginUser(e.target.value)} />
           </label>
           <label className="field">
             <span>Contraseña</span>
-            <input
-              type="password"
-              autoComplete="current-password"
-              required
-              value={loginPassword}
-              onChange={(e) => setLoginPassword(e.target.value)}
-            />
+            <input type="password" autoComplete="current-password" required value={loginPassword} onChange={(e) => setLoginPassword(e.target.value)} />
           </label>
           {authError && <div className="alert-banner">{authError}</div>}
           <button className="btn btn--primary tools-auth-submit" type="submit" disabled={signingIn}>
@@ -474,28 +459,59 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
     );
   }
 
+  const isStaging = cfg?.environment === 'staging';
   const detectedMpMonthlyId = mpMonthlyPlanId || extractMpPlanIdFromUrl(mpMonthlyUrl);
-  const detectedMpYearlyId = mpYearlyPlanId || extractMpPlanIdFromUrl(mpYearlyUrl);
 
   return (
-    <div style={{ minHeight: '100vh', background: 'var(--bg, #f6f3ee)', color: 'var(--ink, #1f1a17)', padding: '24px 16px 56px' }}>
-      <div style={{ maxWidth: 1120, margin: '0 auto' }}>
-        {/* Header */}
-        <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 20, padding: '18px 22px', background: '#fff', borderRadius: 14, border: '1px solid var(--line, #e5ddd3)', boxShadow: '0 4px 14px rgba(0,0,0,0.04)' }}>
+    <div style={{ minHeight: '100vh', background: 'var(--bg, #f6f3ee)', color: 'var(--ink, #1f1a17)', padding: '20px 16px 56px' }}>
+      <div style={{ maxWidth: 1140, margin: '0 auto' }}>
+        {/* P0.1.5: Insignia superior grande e inequívoca del entorno resuelto por el servidor */}
+        {cfg && (
+          <div
+            role="status"
+            style={{
+              marginBottom: 14,
+              padding: '12px 18px',
+              borderRadius: 12,
+              fontWeight: 800,
+              fontSize: '0.96rem',
+              letterSpacing: '0.04em',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: 10,
+              background: isStaging ? '#1e3a8a' : '#7f1d1d',
+              color: '#fff',
+              border: `2px solid ${isStaging ? '#60a5fa' : '#f87171'}`,
+            }}
+          >
+            <span>
+              {isStaging ? '🧪 ENTORNO SERVIDOR: STAGING / PRUEBAS (SANDBOX)' : '🛡️ ENTORNO SERVIDOR: PRODUCCIÓN / COBROS REALES'}
+            </span>
+            <span style={{ fontSize: '0.8rem', fontWeight: 600, opacity: 0.92 }}>
+              {isStaging
+                ? 'Las compras acá solo crean cuentas environment=staging · Prohibido usar claves live_'
+                : 'Las compras acá operan dinero real y cuentas environment=production · Prohibido usar claves test_'}
+            </span>
+          </div>
+        )}
+
+        <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 18, padding: '18px 22px', background: '#fff', borderRadius: 14, border: '1px solid var(--line, #e5ddd3)' }}>
           <div>
             <div style={{ fontSize: '0.76rem', fontWeight: 800, color: 'var(--brand, #b93829)', textTransform: 'uppercase', letterSpacing: '0.08em' }}>
-              Pizzalog Tools · Panel de Administración Comercial
+              Pizzalog Tools Monthly · Panel de Administración de Pagos
             </div>
-            <h1 style={{ margin: '4px 0 0', fontSize: '1.45rem' }}>
-              Pasarelas de Pago & Vinculación de Webhooks
+            <h1 style={{ margin: '4px 0 0', fontSize: '1.4rem' }}>
+              Paddle (USD 18.99/mes) & Mercado Pago (ARS/mes)
             </h1>
-            <div style={{ fontSize: '0.84rem', color: 'var(--muted, #6d6259)', marginTop: 2 }}>
-              Sesión activa: <strong>{adminName}</strong> · Paddle (Internacional) + Mercado Pago (Nacional)
+            <div style={{ fontSize: '0.83rem', color: 'var(--muted, #6d6259)', marginTop: 2 }}>
+              Administrador: <strong>{adminName}</strong> · Entorno controlado por servidor (no editable por navegador)
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button type="button" className="btn btn--secondary" onClick={() => adminToken && loadAll(adminToken)} disabled={loadingData}>
-              {loadingData ? 'Actualizando…' : '↻ Refrescar estado'}
+              {loadingData ? 'Actualizando…' : '↻ Refrescar'}
             </button>
             <button type="button" className="btn btn--secondary" onClick={onExit}>
               Ir a Pizzalog Tools
@@ -505,6 +521,13 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
             </button>
           </div>
         </header>
+
+        {/* Alerta P0.4.6 si existen eventos en needs_review */}
+        {overview && overview.stats.needs_review_count > 0 && (
+          <div style={{ marginBottom: 16, padding: '12px 16px', borderRadius: 10, background: '#fffbeb', border: '2px solid #f59e0b', color: '#92400e', fontWeight: 700, fontSize: '0.88rem' }}>
+            ⚠️ Atención: hay {overview.stats.needs_review_count} evento(s) de webhook en estado <code>needs_review</code> (identidad no verificable o suscripción huérfana). Revisalos en la pestaña 4.
+          </div>
+        )}
 
         {banner && (
           <div
@@ -523,13 +546,12 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
           </div>
         )}
 
-        {/* Navigation Tabs */}
         <nav style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 20 }}>
           {[
-            { id: 'guide', label: '🔗 1. Estado & Guía Paso a Paso' },
-            { id: 'paddle', label: '🌍 2. Paddle (Compras Internacionales)' },
-            { id: 'mercadopago', label: '🇦🇷 3. Mercado Pago (Compras Nacionales)' },
-            { id: 'tester', label: '🧪 4. Probador de Webhooks & Suscripciones' },
+            { id: 'guide', label: '🔗 1. Estado & Secretos del Servidor' },
+            { id: 'paddle', label: '🌍 2. Paddle Monthly (USD 18.99)' },
+            { id: 'mercadopago', label: '🇦🇷 3. Mercado Pago Mensual (ARS)' },
+            { id: 'tester', label: '🧪 4. Diagnóstico, Reconciliación & Eventos' },
           ].map((item) => (
             <button
               key={item.id}
@@ -543,317 +565,180 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
           ))}
         </nav>
 
-        {/* TAB 1: GUIDE & READINESS */}
+        {/* TAB 1: ESTADO, DIFERENCIACIÓN CONFIG CARGADA vs VALIDACIÓN EXTERNA Y SECRETOS PRIVADOS */}
         {tab === 'guide' && cfg && (
           <div style={{ display: 'grid', gap: 18 }}>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 18 }}>
-              {/* Card Paddle */}
-              <section style={{ background: '#fff', borderRadius: 14, padding: 22, border: `2px solid ${cfg.checklist.paddle_ready ? '#10b981' : '#f59e0b'}` }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-                  <h3 style={{ margin: 0, fontSize: '1.12rem' }}>🌍 Paddle Billing v2 (Internacional)</h3>
-                  <span style={{ padding: '4px 10px', borderRadius: 20, fontSize: '0.75rem', fontWeight: 800, background: cfg.checklist.paddle_ready ? '#d1fae5' : '#fef3c7', color: cfg.checklist.paddle_ready ? '#065f46' : '#92400e' }}>
-                    {cfg.checklist.paddle_ready ? 'LISTO' : 'PENDIENTE CONFIGURAR'}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(330px, 1fr))', gap: 18 }}>
+              {/* Tarjeta Paddle */}
+              <section style={{ background: '#fff', borderRadius: 14, padding: 22, border: `2px solid ${cfg.checklist.paddle_checkout_ready ? '#10b981' : '#cbd5e1'}` }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}>
+                  <h3 style={{ margin: 0, fontSize: '1.1rem' }}>🌍 Paddle Monthly (USD {cfg.settings.paddle_monthly_price_usd})</h3>
+                  <span style={{ padding: '4px 10px', borderRadius: 20, fontSize: '0.74rem', fontWeight: 800, background: cfg.checklist.paddle_checkout_ready ? '#d1fae5' : '#f1f5f9', color: cfg.checklist.paddle_checkout_ready ? '#065f46' : '#475569' }}>
+                    {cfg.checklist.paddle_checkout_ready ? 'CHECKOUT PÚBLICO ACTIVO' : 'OCULTO AL PÚBLICO (PRÓXIMAMENTE)'}
                   </span>
                 </div>
-                <p style={{ margin: '0 0 14px', fontSize: '0.86rem', color: 'var(--muted)' }}>
-                  Cobra en USD con tarjeta internacional, PayPal, Apple Pay y Google Pay actuando como Merchant of Record.
-                </p>
+
+                {/* P0.5.5: Diferenciar explícitamente Configuración cargada vs Validación externa completada */}
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 12, fontSize: '0.8rem' }}>
+                  <div style={{ padding: '8px 10px', borderRadius: 8, background: cfg.checklist.paddle_config_loaded ? '#ecfdf5' : '#fef2f2', border: '1px solid #e2e8f0' }}>
+                    <strong>Configuración cargada:</strong><br />
+                    {cfg.checklist.paddle_config_loaded ? '✅ Completa' : '⚠️ Incompleta'}
+                  </div>
+                  <div style={{ padding: '8px 10px', borderRadius: 8, background: cfg.checklist.paddle_external_validated ? '#ecfdf5' : '#fffbeb', border: '1px solid #e2e8f0' }}>
+                    <strong>Validación externa real:</strong><br />
+                    {cfg.checklist.paddle_external_validated ? `✅ ${cfg.settings.paddle_external_validated_at}` : '⏳ Pendiente webhook real'}
+                  </div>
+                </div>
 
                 <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 10, padding: 12, marginBottom: 12 }}>
-                  <div style={{ fontSize: '0.76rem', fontWeight: 700, color: '#475569', marginBottom: 4 }}>
-                    URL DE WEBHOOK PARA PEGAR EN PADDLE (Developer Tools → Notifications):
+                  <div style={{ fontSize: '0.75rem', fontWeight: 700, color: '#475569', marginBottom: 4 }}>
+                    URL DE WEBHOOK ({cfg.paddle_target_environment.toUpperCase()}):
                   </div>
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                    <code style={{ flex: 1, fontSize: '0.82rem', background: '#fff', padding: '7px 10px', borderRadius: 6, border: '1px solid #cbd5e1', wordBreak: 'break-all' }}>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <code style={{ flex: 1, fontSize: '0.8rem', background: '#fff', padding: '6px 8px', borderRadius: 6, border: '1px solid #cbd5e1', wordBreak: 'break-all' }}>
                       {cfg.webhook_urls.paddle}
                     </code>
-                    <button type="button" className="btn btn--primary" style={{ padding: '7px 12px', fontSize: '0.8rem' }} onClick={() => copyText('wh-paddle', cfg.webhook_urls.paddle)}>
-                      {copiedKey === 'wh-paddle' ? '✓ Copiado' : 'Copiar URL'}
+                    <button type="button" className="btn btn--primary" style={{ padding: '6px 10px', fontSize: '0.78rem' }} onClick={() => copyText('wh-pdl', cfg.webhook_urls.paddle)}>
+                      {copiedKey === 'wh-pdl' ? '✓' : 'Copiar'}
                     </button>
                   </div>
                 </div>
 
-                <ul style={{ margin: '0 0 14px', paddingLeft: 20, fontSize: '0.85rem', lineHeight: 1.75 }}>
-                  <li>
-                    {cfg.checklist.paddle_checkout_configured ? '✅' : '⚠️'}{' '}
-                    <strong>Checkout vinculado:</strong>{' '}
-                    {cfg.checklist.paddle_mode === 'overlay_v2'
-                      ? 'Overlay Paddle.js v2 activo (envía email y plan en custom_data)'
-                      : cfg.checklist.paddle_mode === 'payment_links'
-                        ? 'Payment Links directos configurados'
-                        : 'Falta cargar Client Token + Price IDs (pri_...) o links'}
-                  </li>
-                  <li>
-                    {cfg.checklist.paddle_secret_configured ? '✅' : '⚠️'}{' '}
-                    <strong>Firma HMAC (`Paddle-Signature`):</strong>{' '}
-                    {cfg.checklist.paddle_secret_configured ? `Guardada (${cfg.settings.paddle_webhook_secret_masked})` : 'Falta cargar el Webhook Secret (pdl_ntfset_...)'}
-                  </li>
-                  <li>
-                    <strong>Eventos a marcar en Paddle:</strong>{' '}
-                    <span style={{ fontFamily: 'monospace', fontSize: '0.79rem' }}>
-                      {cfg.recommended_events.paddle.join(', ')}
-                    </span>
-                  </li>
+                <ul style={{ margin: 0, paddingLeft: 18, fontSize: '0.83rem', lineHeight: 1.7 }}>
+                  <li>{cfg.checklist.paddle_token_valid ? '✅' : '❌'} Client Token ({isStaging ? 'test_...' : 'live_...'})</li>
+                  <li>{cfg.checklist.paddle_price_valid ? '✅' : '❌'} Price ID mensual (<code>pri_...</code>)</li>
+                  <li>{cfg.server_secrets_status.paddle_api_key_configured ? '✅' : '❌'} Secreto servidor <code>PADDLE_API_KEY</code></li>
+                  <li>{cfg.server_secrets_status.paddle_webhook_secret_configured ? '✅' : '❌'} Secreto servidor <code>PADDLE_WEBHOOK_SECRET</code></li>
+                  {!cfg.server_secrets_status.paddle_secret_env_valid && (
+                    <li style={{ color: '#b91c1c', fontWeight: 700 }}>⛔ {cfg.server_secrets_status.paddle_secret_env_error}</li>
+                  )}
                 </ul>
-
-                <button type="button" className="btn btn--secondary" style={{ width: '100%', justifyContent: 'center' }} onClick={() => setTab('paddle')}>
-                  Configurar Paddle →
-                </button>
               </section>
 
-              {/* Card Mercado Pago */}
-              <section style={{ background: '#fff', borderRadius: 14, padding: 22, border: `2px solid ${cfg.checklist.mercadopago_ready ? '#10b981' : '#f59e0b'}` }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-                  <h3 style={{ margin: 0, fontSize: '1.12rem' }}>🇦🇷 Mercado Pago (Compras Nacionales)</h3>
-                  <span style={{ padding: '4px 10px', borderRadius: 20, fontSize: '0.75rem', fontWeight: 800, background: cfg.checklist.mercadopago_ready ? '#d1fae5' : '#fef3c7', color: cfg.checklist.mercadopago_ready ? '#065f46' : '#92400e' }}>
-                    {cfg.checklist.mercadopago_ready ? 'LISTO' : 'PENDIENTE CONFIGURAR'}
+              {/* Tarjeta Mercado Pago */}
+              <section style={{ background: '#fff', borderRadius: 14, padding: 22, border: `2px solid ${cfg.checklist.mercadopago_checkout_ready ? '#10b981' : '#cbd5e1'}` }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}>
+                  <h3 style={{ margin: 0, fontSize: '1.1rem' }}>🇦🇷 Mercado Pago Mensual (ARS)</h3>
+                  <span style={{ padding: '4px 10px', borderRadius: 20, fontSize: '0.74rem', fontWeight: 800, background: cfg.checklist.mercadopago_checkout_ready ? '#d1fae5' : '#f1f5f9', color: cfg.checklist.mercadopago_checkout_ready ? '#065f46' : '#475569' }}>
+                    {cfg.checklist.mercadopago_checkout_ready ? 'CHECKOUT PÚBLICO ACTIVO' : 'OCULTO AL PÚBLICO (PRÓXIMAMENTE)'}
                   </span>
                 </div>
-                <p style={{ margin: '0 0 14px', fontSize: '0.86rem', color: 'var(--muted)' }}>
-                  Cobra en pesos argentinos con dinero en cuenta, débito o crédito mediante planes de suscripción (`preapproval_plan_id`) o pagos únicos.
-                </p>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 12, fontSize: '0.8rem' }}>
+                  <div style={{ padding: '8px 10px', borderRadius: 8, background: cfg.checklist.mercadopago_config_loaded ? '#ecfdf5' : '#fef2f2', border: '1px solid #e2e8f0' }}>
+                    <strong>Configuración cargada:</strong><br />
+                    {cfg.checklist.mercadopago_config_loaded ? '✅ Completa' : '⚠️ Incompleta'}
+                  </div>
+                  <div style={{ padding: '8px 10px', borderRadius: 8, background: cfg.checklist.mercadopago_external_validated ? '#ecfdf5' : '#fffbeb', border: '1px solid #e2e8f0' }}>
+                    <strong>Validación externa real:</strong><br />
+                    {cfg.checklist.mercadopago_external_validated ? `✅ ${cfg.settings.mercadopago_external_validated_at}` : '⏳ Pendiente webhook real'}
+                  </div>
+                </div>
 
                 <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 10, padding: 12, marginBottom: 12 }}>
-                  <div style={{ fontSize: '0.76rem', fontWeight: 700, color: '#475569', marginBottom: 4 }}>
-                    URL DE WEBHOOK PARA PEGAR EN MERCADO PAGO (Tus integraciones → Webhooks):
+                  <div style={{ fontSize: '0.75rem', fontWeight: 700, color: '#475569', marginBottom: 4 }}>
+                    URL DE WEBHOOK MERCADO PAGO:
                   </div>
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                    <code style={{ flex: 1, fontSize: '0.82rem', background: '#fff', padding: '7px 10px', borderRadius: 6, border: '1px solid #cbd5e1', wordBreak: 'break-all' }}>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <code style={{ flex: 1, fontSize: '0.8rem', background: '#fff', padding: '6px 8px', borderRadius: 6, border: '1px solid #cbd5e1', wordBreak: 'break-all' }}>
                       {cfg.webhook_urls.mercadopago}
                     </code>
-                    <button type="button" className="btn btn--primary" style={{ padding: '7px 12px', fontSize: '0.8rem' }} onClick={() => copyText('wh-mp', cfg.webhook_urls.mercadopago)}>
-                      {copiedKey === 'wh-mp' ? '✓ Copiado' : 'Copiar URL'}
+                    <button type="button" className="btn btn--primary" style={{ padding: '6px 10px', fontSize: '0.78rem' }} onClick={() => copyText('wh-mp', cfg.webhook_urls.mercadopago)}>
+                      {copiedKey === 'wh-mp' ? '✓' : 'Copiar'}
                     </button>
                   </div>
                 </div>
 
-                <ul style={{ margin: '0 0 14px', paddingLeft: 20, fontSize: '0.85rem', lineHeight: 1.75 }}>
-                  <li>
-                    {cfg.checklist.mercadopago_checkout_configured ? '✅' : '⚠️'}{' '}
-                    <strong>Links / Planes de Checkout:</strong>{' '}
-                    {cfg.checklist.mercadopago_checkout_configured ? 'Configurados con detección automática de ID de plan' : 'Falta pegar links de suscripción Mensual / Anual'}
-                  </li>
-                  <li>
-                    {cfg.checklist.mercadopago_token_configured ? '✅' : '⚠️'}{' '}
-                    <strong>Access Token verificador:</strong>{' '}
-                    {cfg.checklist.mercadopago_token_configured ? `Guardado (${cfg.settings.mercadopago_access_token_masked})` : 'Falta cargar Access Token (APP_USR-...)'}
-                  </li>
-                  <li>
-                    <strong>Eventos a marcar en Mercado Pago:</strong>{' '}
-                    <span style={{ fontFamily: 'monospace', fontSize: '0.79rem' }}>
-                      Pagos (`payment`) y Planes y suscripciones (`subscription_preapproval`)
-                    </span>
-                  </li>
+                <ul style={{ margin: 0, paddingLeft: 18, fontSize: '0.83rem', lineHeight: 1.7 }}>
+                  <li>{cfg.checklist.mercadopago_url_valid ? '✅' : '❌'} URL y <code>preapproval_plan_id</code> mensual válidos</li>
+                  <li>{cfg.checklist.mercadopago_price_valid ? '✅' : '❌'} Precio fijo mensual en ARS definido</li>
+                  <li>{cfg.server_secrets_status.mp_access_token_configured ? '✅' : '❌'} Secreto servidor <code>MP_ACCESS_TOKEN</code></li>
+                  <li>{cfg.server_secrets_status.mp_webhook_secret_configured ? '✅' : '❌'} Secreto servidor <code>MP_WEBHOOK_SECRET</code></li>
+                  {!cfg.server_secrets_status.mp_secret_env_valid && (
+                    <li style={{ color: '#b91c1c', fontWeight: 700 }}>⛔ {cfg.server_secrets_status.mp_secret_env_error}</li>
+                  )}
                 </ul>
-
-                <button type="button" className="btn btn--secondary" style={{ width: '100%', justifyContent: 'center' }} onClick={() => setTab('mercadopago')}>
-                  Configurar Mercado Pago →
-                </button>
               </section>
             </div>
 
-            {/* Explicación visual del flujo Checkout -> Webhook */}
-            <section style={{ background: '#fff', borderRadius: 14, padding: 22, border: '1px solid var(--line, #e5ddd3)' }}>
-              <h3 style={{ margin: '0 0 10px', fontSize: '1.05rem' }}>¿Cómo queda vinculada automáticamente cada compra con su cuenta?</h3>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 14, fontSize: '0.85rem', lineHeight: 1.55 }}>
-                <div style={{ padding: 14, borderRadius: 10, background: '#faf7f2', border: '1px solid #ebe3d6' }}>
-                  <strong>1. En el Checkout</strong>
-                  <p style={{ margin: '6px 0 0', color: 'var(--muted)' }}>
-                    El comprador elige <em>Mensual</em> o <em>Anual</em> e ingresa su email. En Paddle enviamos ese email y el plan en `custom_data` junto al `price_id` (`pri_...`). En Mercado Pago viajamos con el `preapproval_plan_id` y `external_reference`.
-                  </p>
-                </div>
-                <div style={{ padding: 14, borderRadius: 10, background: '#faf7f2', border: '1px solid #ebe3d6' }}>
-                  <strong>2. En el Webhook</strong>
-                  <p style={{ margin: '6px 0 0', color: 'var(--muted)' }}>
-                    El backend valida la firma criptográfica (`Paddle-Signature` o consulta oficial con `Access Token` / `x-signature` en Mercado Pago) y cruza el ID del precio/plan configurado acá para saber con exactitud si acredita 1 mes o 1 año.
-                  </p>
-                </div>
-                <div style={{ padding: 14, borderRadius: 10, background: '#faf7f2', border: '1px solid #ebe3d6' }}>
-                  <strong>3. Alta y Activación</strong>
-                  <p style={{ margin: '6px 0 0', color: 'var(--muted)' }}>
-                    Crea o renueva la cuenta en `tools_accounts`, registra la suscripción en `tools_subscriptions` y envía por email el enlace `?activate=...` para que el cliente elija su contraseña sin intervención manual.
-                  </p>
-                </div>
+            {/* P1: Gestión privada de secretos y procedimiento de rotación */}
+            <section style={{ background: '#fff', borderRadius: 14, padding: 22, border: '1px solid var(--line)' }}>
+              <h3 style={{ margin: '0 0 8px', fontSize: '1.02rem' }}>🔐 Secretos Privados del Servidor y Procedimiento de Rotación</h3>
+              <p style={{ margin: '0 0 10px', fontSize: '0.84rem', color: 'var(--muted)', lineHeight: 1.55 }}>
+                Por seguridad de producción, este panel jamás recibe, muestra ni sobrescribe secretos privados desde el navegador. Las claves <code>PADDLE_API_KEY</code>, <code>PADDLE_WEBHOOK_SECRET</code>, <code>MP_ACCESS_TOKEN</code> y <code>MP_WEBHOOK_SECRET</code> se definen únicamente en las variables de entorno privadas del hosting o en <code>backend/config/config.local.php</code> de cada instalación.
+              </p>
+              <div style={{ fontSize: '0.83rem', background: '#f8fafc', padding: '12px 14px', borderRadius: 10, border: '1px solid #e2e8f0' }}>
+                <strong>Rotación sin caída de servicio:</strong> 1) Generá el nuevo secreto en Paddle / Mercado Pago y actualizá <code>config.local.php</code> en el servidor → 2) Verificá firma en verde desde la pestaña Diagnóstico y enviá una notificación real desde el proveedor → 3) Revocá la clave anterior en el proveedor.
               </div>
             </section>
           </div>
         )}
 
-        {/* TAB 2: PADDLE SETTINGS */}
+        {/* TAB 2: PADDLE MONTHLY */}
         {tab === 'paddle' && cfg && (
-          <form onSubmit={(e) => handleSaveConfig(e)} style={{ background: '#fff', borderRadius: 14, padding: 24, border: '1px solid var(--line, #e5ddd3)', display: 'grid', gap: 18 }}>
+          <form onSubmit={handleSaveConfig} style={{ background: '#fff', borderRadius: 14, padding: 24, border: '1px solid var(--line)', display: 'grid', gap: 16 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
               <div>
-                <h2 style={{ margin: 0, fontSize: '1.2rem' }}>🌍 Configuración de Paddle Billing v2 (Compras Internacionales)</h2>
-                <p style={{ margin: '4px 0 0', fontSize: '0.86rem', color: 'var(--muted)' }}>
-                  Vinculá tus precios en USD de Paddle con el modal de planes y el receptor de webhooks `/billing/webhook/paddle`.
+                <h2 style={{ margin: 0, fontSize: '1.18rem' }}>🌍 Paddle Billing v2 — Pizzalog Tools Monthly (USD {cfg.settings.paddle_monthly_price_usd}/mes)</h2>
+                <p style={{ margin: '4px 0 0', fontSize: '0.85rem', color: 'var(--muted)' }}>
+                  Entorno exigido por este servidor: <strong>{isStaging ? 'Paddle Sandbox (test_...)' : 'Paddle Live (live_...)'}</strong>. Eventos aceptados: <code>{cfg.recommended_events.paddle.join(', ')}</code>.
                 </p>
               </div>
               <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: '0.9rem' }}>
                 <input type="checkbox" checked={paddleEnabled} onChange={(e) => setPaddleEnabled(e.target.checked)} />
-                Habilitar Paddle en el Checkout
+                Publicar botón de Paddle si checkout_ready es verdadero
               </label>
             </div>
 
-            <div style={{ background: '#f8fafc', padding: 14, borderRadius: 10, border: '1px solid #e2e8f0' }}>
-              <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#334155', marginBottom: 6 }}>
-                Paso 1 — En tu panel de Paddle (Developer Tools → Notifications → New Destination), pegá esta URL y marcá `transaction.completed`, `subscription.activated`, `subscription.updated`, `subscription.past_due` y `subscription.canceled`:
-              </div>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                <code style={{ flex: 1, padding: '8px 10px', background: '#fff', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: '0.84rem' }}>
-                  {cfg.webhook_urls.paddle}
-                </code>
-                <button type="button" className="btn btn--secondary" onClick={() => copyText('pdl-url-2', cfg.webhook_urls.paddle)}>
-                  {copiedKey === 'pdl-url-2' ? '✓ Copiada' : 'Copiar URL'}
-                </button>
-              </div>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 14 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 14 }}>
               <label className="field">
-                <span>Entorno de Paddle</span>
-                <select value={paddleEnv} onChange={(e) => setPaddleEnv(e.target.value as 'production' | 'sandbox')}>
-                  <option value="production">Producción (Cobros reales — live_...)</option>
-                  <option value="sandbox">Sandbox / Pruebas (test_...)</option>
-                </select>
-              </label>
-              <label className="field">
-                <span>Client-side Token (Paddle.js v2 Overlay — Recomendado)</span>
+                <span>Client-side Token ({isStaging ? 'debe iniciar con test_' : 'debe iniciar con live_'})</span>
                 <input
                   type="text"
-                  placeholder="live_xxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                  placeholder={isStaging ? 'test_xxxxxxxxxxxxxxxxxxxxxx' : 'live_xxxxxxxxxxxxxxxxxxxxxx'}
                   value={paddleClientToken}
                   onChange={(e) => setPaddleClientToken(e.target.value)}
                 />
               </label>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 14 }}>
               <label className="field">
-                <span>Price ID Plan Mensual (`pri_...`)</span>
+                <span>Price ID Mensual Único (`pri_...` · USD 18.99/mes)</span>
                 <input
                   type="text"
-                  placeholder="pri_01h..."
+                  placeholder="pri_01..."
                   value={paddleMonthlyPriceId}
                   onChange={(e) => setPaddleMonthlyPriceId(e.target.value)}
                 />
-                <small style={{ color: 'var(--muted)' }}>El webhook identificará automáticamente este ID como suscripción Mensual.</small>
-              </label>
-              <label className="field">
-                <span>Price ID Plan Anual (`pri_...`)</span>
-                <input
-                  type="text"
-                  placeholder="pri_01h..."
-                  value={paddleYearlyPriceId}
-                  onChange={(e) => setPaddleYearlyPriceId(e.target.value)}
-                />
-                <small style={{ color: 'var(--muted)' }}>El webhook identificará automáticamente este ID como suscripción Anual.</small>
+                <small style={{ color: 'var(--muted)' }}>Cualquier webhook con otro Price ID será ignorado y auditado como <code>ignored_unrecognized_price</code>.</small>
               </label>
             </div>
 
-            <div style={{ borderTop: '1px solid var(--line)', paddingTop: 14 }}>
-              <div style={{ fontSize: '0.86rem', fontWeight: 700, marginBottom: 8 }}>
-                Alternativa opcional: Enlaces directos de pago (si no usás Overlay con Client Token)
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 14 }}>
-                <label className="field">
-                  <span>URL Checkout Mensual (Payment Link HTTPS)</span>
-                  <input
-                    type="url"
-                    placeholder="https://pay.paddle.io/..."
-                    value={paddleMonthlyUrl}
-                    onChange={(e) => setPaddleMonthlyUrl(e.target.value)}
-                  />
-                </label>
-                <label className="field">
-                  <span>URL Checkout Anual (Payment Link HTTPS)</span>
-                  <input
-                    type="url"
-                    placeholder="https://pay.paddle.io/..."
-                    value={paddleYearlyUrl}
-                    onChange={(e) => setPaddleYearlyUrl(e.target.value)}
-                  />
-                </label>
-              </div>
-            </div>
-
-            <div style={{ borderTop: '1px solid var(--line)', paddingTop: 14, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 14 }}>
-              <label className="field">
-                <span>
-                  Webhook Secret Key (`pdl_ntfset_...`){' '}
-                  {cfg.settings.has_paddle_webhook_secret && (
-                    <strong style={{ color: '#059669' }}>· Guardada ({cfg.settings.paddle_webhook_secret_masked})</strong>
-                  )}
-                </span>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  placeholder={cfg.settings.has_paddle_webhook_secret ? 'Dejar vacío para conservar la actual' : 'Pegá acá tu clave secreta pdl_ntfset_...'}
-                  value={paddleWebhookSecret}
-                  onChange={(e) => setPaddleWebhookSecret(e.target.value)}
-                />
-                <small style={{ color: 'var(--muted)' }}>Se usa para verificar `Paddle-Signature` en cada notificación entrante.</small>
-              </label>
-
-              <label className="field">
-                <span>
-                  Paddle API Key (Opcional · `pdl_live_apikey_...`){' '}
-                  {cfg.settings.has_paddle_api_key && (
-                    <strong style={{ color: '#059669' }}>· Guardada ({cfg.settings.paddle_api_key_masked})</strong>
-                  )}
-                </span>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  placeholder={cfg.settings.has_paddle_api_key ? 'Dejar vacío para conservar la actual' : 'Opcional: consulta email por customer_id'}
-                  value={paddleApiKey}
-                  onChange={(e) => setPaddleApiKey(e.target.value)}
-                />
-                <small style={{ color: 'var(--muted)' }}>Respaldo por si un enlace externo de Paddle no incluye `custom_data.tools_email`.</small>
-              </label>
-            </div>
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
               <button type="submit" className="btn btn--primary" disabled={savingCfg}>
-                {savingCfg ? 'Guardando…' : '💾 Guardar configuración de Paddle'}
+                {savingCfg ? 'Guardando…' : '💾 Guardar parámetros públicos de Paddle'}
               </button>
             </div>
           </form>
         )}
 
-        {/* TAB 3: MERCADO PAGO SETTINGS */}
+        {/* TAB 3: MERCADO PAGO MONTHLY */}
         {tab === 'mercadopago' && cfg && (
-          <form onSubmit={(e) => handleSaveConfig(e)} style={{ background: '#fff', borderRadius: 14, padding: 24, border: '1px solid var(--line, #e5ddd3)', display: 'grid', gap: 18 }}>
+          <form onSubmit={handleSaveConfig} style={{ background: '#fff', borderRadius: 14, padding: 24, border: '1px solid var(--line)', display: 'grid', gap: 16 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
               <div>
-                <h2 style={{ margin: 0, fontSize: '1.2rem' }}>🇦🇷 Configuración de Mercado Pago (Compras Nacionales)</h2>
-                <p style={{ margin: '4px 0 0', fontSize: '0.86rem', color: 'var(--muted)' }}>
-                  Pegá los links de tus planes de suscripción de Mercado Pago y el sistema vinculará automáticamente cada `preapproval_plan_id` con el webhook.
+                <h2 style={{ margin: 0, fontSize: '1.18rem' }}>🇦🇷 Mercado Pago — Plan Mensual en ARS</h2>
+                <p style={{ margin: '4px 0 0', fontSize: '0.85rem', color: 'var(--muted)' }}>
+                  Eventos a activar en Mercado Pago: <code>{cfg.recommended_events.mercadopago.join(', ')}</code>.
                 </p>
               </div>
               <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: '0.9rem' }}>
                 <input type="checkbox" checked={mpEnabled} onChange={(e) => setMpEnabled(e.target.checked)} />
-                Habilitar Mercado Pago en el Checkout
+                Publicar botón de Mercado Pago si checkout_ready es verdadero
               </label>
-            </div>
-
-            <div style={{ background: '#f8fafc', padding: 14, borderRadius: 10, border: '1px solid #e2e8f0' }}>
-              <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#334155', marginBottom: 6 }}>
-                Paso 1 — En Mercado Pago Developers (Tus integraciones → Webhooks → Modo Producción), pegá esta URL y activá los eventos de Pagos y Planes/Suscripciones:
-              </div>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                <code style={{ flex: 1, padding: '8px 10px', background: '#fff', border: '1px solid #cbd5e1', borderRadius: 6, fontSize: '0.84rem' }}>
-                  {cfg.webhook_urls.mercadopago}
-                </code>
-                <button type="button" className="btn btn--secondary" onClick={() => copyText('mp-url-2', cfg.webhook_urls.mercadopago)}>
-                  {copiedKey === 'mp-url-2' ? '✓ Copiada' : 'Copiar URL'}
-                </button>
-              </div>
             </div>
 
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 14 }}>
               <label className="field">
-                <span>Link de Checkout / Suscripción Mensual (Mercado Pago)</span>
+                <span>URL de Suscripción Mensual Mercado Pago (HTTPS)</span>
                 <input
                   type="url"
                   placeholder="https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_plan_id=..."
@@ -867,35 +752,13 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
                 />
                 {detectedMpMonthlyId && (
                   <small style={{ color: '#059669', fontWeight: 600 }}>
-                    ✓ ID de plan mensual detectado para el webhook: <code>{detectedMpMonthlyId}</code>
+                    ✓ Plan ID mensual permitido en webhook: <code>{detectedMpMonthlyId}</code>
                   </small>
                 )}
               </label>
 
               <label className="field">
-                <span>Link de Checkout / Suscripción Anual (Mercado Pago)</span>
-                <input
-                  type="url"
-                  placeholder="https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_plan_id=..."
-                  value={mpYearlyUrl}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    setMpYearlyUrl(v);
-                    const extracted = extractMpPlanIdFromUrl(v);
-                    if (extracted) setMpYearlyPlanId(extracted);
-                  }}
-                />
-                {detectedMpYearlyId && (
-                  <small style={{ color: '#059669', fontWeight: 600 }}>
-                    ✓ ID de plan anual detectado para el webhook: <code>{detectedMpYearlyId}</code>
-                  </small>
-                )}
-              </label>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 14 }}>
-              <label className="field">
-                <span>ID Plan Mensual (`preapproval_plan_id` opcional si pegaste el link arriba)</span>
+                <span>ID Plan Mensual (`preapproval_plan_id` exacto)</span>
                 <input
                   type="text"
                   placeholder="2c938084..."
@@ -903,146 +766,101 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
                   onChange={(e) => setMpMonthlyPlanId(e.target.value)}
                 />
               </label>
+
               <label className="field">
-                <span>ID Plan Anual (`preapproval_plan_id` opcional si pegaste el link arriba)</span>
+                <span>Precio Mensual Fijo en ARS (mostrado en el checkout argentino)</span>
                 <input
-                  type="text"
-                  placeholder="2c938084..."
-                  value={mpYearlyPlanId}
-                  onChange={(e) => setMpYearlyPlanId(e.target.value)}
+                  type="number"
+                  min="1"
+                  step="1"
+                  placeholder="Ej: 22900"
+                  value={mpMonthlyPriceArs}
+                  onChange={(e) => setMpMonthlyPriceArs(e.target.value)}
                 />
               </label>
             </div>
 
-            <div style={{ borderTop: '1px solid var(--line)', paddingTop: 14, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 14 }}>
+            <div style={{ borderTop: '1px solid var(--line)', paddingTop: 14, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 14 }}>
               <label className="field">
-                <span>
-                  Access Token de Producción (`APP_USR-...`){' '}
-                  {cfg.settings.has_mercadopago_access_token && (
-                    <strong style={{ color: '#059669' }}>· Guardado ({cfg.settings.mercadopago_access_token_masked})</strong>
-                  )}
-                </span>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  placeholder={cfg.settings.has_mercadopago_access_token ? 'Dejar vacío para conservar el actual' : 'APP_USR-...'}
-                  value={mpAccessToken}
-                  onChange={(e) => setMpAccessToken(e.target.value)}
-                />
-                <small style={{ color: 'var(--muted)' }}>Indispensable para consultar en `api.mercadopago.com` el estado real del pago o suscripción cuando llega el webhook.</small>
+                <span>URL pública de Tools ({isStaging ? 'staging' : 'producción'})</span>
+                <input type="url" value={toolsPublicUrl} onChange={(e) => setToolsPublicUrl(e.target.value)} />
               </label>
-
               <label className="field">
-                <span>
-                  Clave Secreta Webhook (`x-signature` · Opcional){' '}
-                  {cfg.settings.has_mercadopago_webhook_secret && (
-                    <strong style={{ color: '#059669' }}>· Guardada ({cfg.settings.mercadopago_webhook_secret_masked})</strong>
-                  )}
-                </span>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  placeholder={cfg.settings.has_mercadopago_webhook_secret ? 'Dejar vacío para conservar la actual' : 'Clave secreta de Tus integraciones → Webhooks'}
-                  value={mpWebhookSecret}
-                  onChange={(e) => setMpWebhookSecret(e.target.value)}
-                />
-                <small style={{ color: 'var(--muted)' }}>Verifica la firma HMAC `x-signature` enviada por Mercado Pago.</small>
+                <span>Teléfono WhatsApp Comercial</span>
+                <input type="text" value={whatsappPhone} onChange={(e) => setWhatsappPhone(e.target.value)} />
+              </label>
+              <label className="field">
+                <span>Email de Soporte</span>
+                <input type="email" value={supportEmail} onChange={(e) => setSupportEmail(e.target.value)} />
               </label>
             </div>
 
-            <div style={{ borderTop: '1px solid var(--line)', paddingTop: 14 }}>
-              <div style={{ fontSize: '0.88rem', fontWeight: 700, marginBottom: 10 }}>
-                URLs generales y soporte comercial
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 14 }}>
-                <label className="field">
-                  <span>URL pública de Pizzalog Tools (para links de activación)</span>
-                  <input type="url" value={toolsPublicUrl} onChange={(e) => setToolsPublicUrl(e.target.value)} />
-                </label>
-                <label className="field">
-                  <span>Teléfono WhatsApp Comercial</span>
-                  <input type="text" value={whatsappPhone} onChange={(e) => setWhatsappPhone(e.target.value)} />
-                </label>
-                <label className="field">
-                  <span>Email de Soporte</span>
-                  <input type="email" value={supportEmail} onChange={(e) => setSupportEmail(e.target.value)} />
-                </label>
-              </div>
-            </div>
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
               <button type="submit" className="btn btn--primary" disabled={savingCfg}>
-                {savingCfg ? 'Guardando…' : '💾 Guardar configuración de Mercado Pago & Soporte'}
+                {savingCfg ? 'Guardando…' : '💾 Guardar parámetros de Mercado Pago & Soporte'}
               </button>
             </div>
           </form>
         )}
 
-        {/* TAB 4: TESTER & LIVE MONITOR */}
+        {/* TAB 4: SIMULADOR SEGURO, RECONCILIACIÓN Y AUDITORÍA DE EVENTOS */}
         {tab === 'tester' && (
           <div style={{ display: 'grid', gap: 18 }}>
-            {/* Stats */}
             {overview && (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 12 }}>
                 {[
-                  { label: 'Cuentas Activas', val: `${overview.stats.active_accounts} / ${overview.stats.total_accounts}` },
-                  { label: 'Suscripciones Paddle', val: overview.stats.paddle_active },
-                  { label: 'Suscripciones Mercado Pago', val: overview.stats.mercadopago_active },
-                  { label: 'Webhooks Procesados', val: overview.stats.webhook_events_total },
+                  { label: `Cuentas (${overview.environment})`, val: `${overview.stats.active_accounts} / ${overview.stats.total_accounts}` },
+                  { label: 'Paddle Activas', val: overview.stats.paddle_active },
+                  { label: 'Mercado Pago Activas', val: overview.stats.mercadopago_active },
+                  { label: 'Eventos Webhook', val: overview.stats.webhook_events_total },
+                  { label: 'En Revisión (needs_review)', val: overview.stats.needs_review_count },
                 ].map((s) => (
-                  <div key={s.label} style={{ background: '#fff', padding: '14px 18px', borderRadius: 12, border: '1px solid var(--line)' }}>
-                    <div style={{ fontSize: '0.78rem', color: 'var(--muted)', fontWeight: 700 }}>{s.label}</div>
-                    <div style={{ fontSize: '1.55rem', fontWeight: 800, marginTop: 4 }}>{s.val}</div>
+                  <div key={s.label} style={{ background: '#fff', padding: '14px 16px', borderRadius: 12, border: '1px solid var(--line)' }}>
+                    <div style={{ fontSize: '0.76rem', color: 'var(--muted)', fontWeight: 700 }}>{s.label}</div>
+                    <div style={{ fontSize: '1.45rem', fontWeight: 800, marginTop: 4 }}>{s.val}</div>
                   </div>
                 ))}
               </div>
             )}
 
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: 18 }}>
-              {/* Simulador de Webhook */}
               <form onSubmit={handleRunSimulation} style={{ background: '#fff', borderRadius: 14, padding: 22, border: '1px solid var(--line)', display: 'grid', gap: 12 }}>
-                <h3 style={{ margin: 0, fontSize: '1.08rem' }}>🧪 Simulador de Vinculación Checkout ↔ Webhook</h3>
-                <p style={{ margin: 0, fontSize: '0.84rem', color: 'var(--muted)' }}>
-                  Comprobá cómo el servidor firma, interpreta el ID de precio/plan y da de alta al comprador antes de salir a cobrar en vivo.
+                <h3 style={{ margin: 0, fontSize: '1.06rem' }}>🧪 Diagnóstico Interno de Firmas y Price/Plan ID</h3>
+                <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--muted)' }}>
+                  Verifica que los secretos del servidor firmen correctamente y que el Price ID / Plan ID mensual esté configurado.{' '}
+                  {!isStaging && <strong>En PRODUCCIÓN solo ejecuta diagnóstico sin crear cuentas.</strong>}
                 </p>
 
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                   <label className="field">
                     <span>Pasarela</span>
                     <select value={simProvider} onChange={(e) => setSimProvider(e.target.value as 'paddle' | 'mercadopago')}>
-                      <option value="paddle">🌍 Paddle (Internacional)</option>
-                      <option value="mercadopago">🇦🇷 Mercado Pago (Nacional)</option>
+                      <option value="paddle">🌍 Paddle Monthly</option>
+                      <option value="mercadopago">🇦🇷 Mercado Pago Mensual</option>
                     </select>
                   </label>
                   <label className="field">
-                    <span>Ciclo del Checkout</span>
-                    <select value={simPlan} onChange={(e) => setSimPlan(e.target.value as 'monthly' | 'yearly')}>
-                      <option value="yearly">Plan Anual</option>
-                      <option value="monthly">Plan Mensual</option>
-                    </select>
-                  </label>
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                  <label className="field">
-                    <span>Evento a simular</span>
+                    <span>Evento</span>
                     <select value={simEventKind} onChange={(e) => setSimEventKind(e.target.value as 'purchase' | 'cancel')}>
-                      <option value="purchase">Compra / Renovación aprobada</option>
-                      <option value="cancel">Cancelación de suscripción</option>
-                    </select>
-                  </label>
-                  <label className="field">
-                    <span>Modo de prueba</span>
-                    <select value={simMode} onChange={(e) => setSimMode(e.target.value as 'dry_run' | 'execute')}>
-                      <option value="dry_run">Solo diagnóstico (no escribe en BD)</option>
-                      <option value="execute">Crear/renovar cuenta de prueba real</option>
+                      <option value="purchase">Alta / Renovación</option>
+                      <option value="cancel">Cancelación</option>
                     </select>
                   </label>
                 </div>
 
+                {isStaging && (
+                  <label className="field">
+                    <span>Modo (solo habilitado en Staging)</span>
+                    <select value={simMode} onChange={(e) => setSimMode(e.target.value as 'dry_run' | 'execute')}>
+                      <option value="dry_run">Solo diagnóstico (dry_run)</option>
+                      <option value="execute">Crear cuenta de prueba en staging</option>
+                    </select>
+                  </label>
+                )}
+
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                   <label className="field">
-                    <span>Email comprador de prueba</span>
+                    <span>Email de prueba</span>
                     <input type="email" required value={simEmail} onChange={(e) => setSimEmail(e.target.value)} />
                   </label>
                   <label className="field">
@@ -1051,55 +869,41 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
                   </label>
                 </div>
 
-                <button type="submit" className="btn btn--primary" disabled={runningSim}>
-                  {runningSim ? 'Probando vinculación…' : '▶ Probar vinculación ahora'}
-                </button>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button type="submit" className="btn btn--primary" disabled={runningSim}>
+                    {runningSim ? 'Verificando…' : '▶ Ejecutar diagnóstico'}
+                  </button>
+                  <button type="button" className="btn btn--secondary" onClick={handleReconcile} disabled={reconciling}>
+                    {reconciling ? 'Reconciliando…' : '🔄 Reconciliar suscripciones con APIs'}
+                  </button>
+                </div>
 
                 {simResult && (
-                  <div style={{ marginTop: 6, padding: 14, borderRadius: 10, background: '#f8fafc', border: '1px solid #cbd5e1', fontSize: '0.83rem', lineHeight: 1.6 }}>
-                    <div><strong>Pasarela:</strong> {simResult.provider.toUpperCase()} ({simResult.resolved.event_type})</div>
-                    <div>
-                      <strong>Firma HMAC:</strong>{' '}
-                      {simResult.signature_configured
-                        ? (simResult.signature_verified ? '✅ Verificada con tu secreto guardado' : '❌ Falló verificación')
-                        : '⚠️ Sin secreto configurado aún (prueba estructural OK)'}
-                    </div>
-                    <div><strong>Plan detectado:</strong> <code>{simResult.resolved.plan}</code> (vinculado vía <code>{simResult.resolved.matched_by}</code>)</div>
-                    <div><strong>Acción resultante:</strong> <code>{simResult.resolved.action}</code> · Vencimiento: {simResult.resolved.period_end}</div>
-                    {simResult.provisioned?.activation_link && (
-                      <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px dashed #cbd5e1' }}>
-                        <strong>Link de activación generado:</strong>
-                        <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
-                          <code style={{ flex: 1, background: '#fff', padding: '5px 8px', borderRadius: 6, border: '1px solid #cbd5e1', wordBreak: 'break-all' }}>
-                            {simResult.provisioned.activation_link}
-                          </code>
-                          <button type="button" className="btn btn--secondary" style={{ padding: '4px 10px', fontSize: '0.78rem' }} onClick={() => copyText('sim-act', simResult.provisioned!.activation_link!)}>
-                            {copiedKey === 'sim-act' ? '✓' : 'Copiar'}
-                          </button>
-                        </div>
-                      </div>
-                    )}
+                  <div style={{ marginTop: 6, padding: 12, borderRadius: 10, background: '#f8fafc', border: '1px solid #cbd5e1', fontSize: '0.82rem', lineHeight: 1.6 }}>
+                    <div><strong>Entorno:</strong> <code>{simResult.environment}</code> · <strong>Proveedor:</strong> {simResult.provider.toUpperCase()}</div>
+                    <div><strong>Firma HMAC servidor:</strong> {simResult.signature_verified ? '✅ Verificada' : '❌ Falta secreto o firma inválida'}</div>
+                    <div><strong>ID mensual configurado:</strong> <code>{simResult.configured_price_or_plan_id || 'SIN CONFIGURAR'}</code></div>
+                    <div><strong>Resultado:</strong> <code>{simResult.status}</code></div>
                   </div>
                 )}
               </form>
 
-              {/* Alta Manual por Transferencia */}
               <form onSubmit={handleManualAccount} style={{ background: '#fff', borderRadius: 14, padding: 22, border: '1px solid var(--line)', display: 'grid', gap: 12, alignContent: 'start' }}>
-                <h3 style={{ margin: 0, fontSize: '1.08rem' }}>⚡ Alta Manual Directa (Transferencia / Cortesía)</h3>
-                <p style={{ margin: 0, fontSize: '0.84rem', color: 'var(--muted)' }}>
-                  Habilitá una cuenta de Pizzalog Tools al instante si un cliente abonó por transferencia bancaria directa.
+                <h3 style={{ margin: 0, fontSize: '1.06rem' }}>⚡ Alta Manual en {cfg?.environment.toUpperCase()}</h3>
+                <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--muted)' }}>
+                  Crea una cuenta confinada estrictamente al entorno <code>{cfg?.environment}</code>.
                 </p>
                 <label className="field">
                   <span>Email del cliente</span>
-                  <input type="email" required value={manualEmail} onChange={(e) => setManualEmail(e.target.value)} placeholder="cliente@pizzeria.com" />
+                  <input type="email" required value={manualEmail} onChange={(e) => setManualEmail(e.target.value)} />
                 </label>
                 <label className="field">
-                  <span>Nombre de la pizzería / cliente</span>
-                  <input type="text" required value={manualName} onChange={(e) => setManualName(e.target.value)} placeholder="Pizzería San José" />
+                  <span>Nombre de la pizzería</span>
+                  <input type="text" required value={manualName} onChange={(e) => setManualName(e.target.value)} />
                 </label>
                 <label className="field">
                   <span>Contraseña inicial (mínimo 12 caracteres)</span>
-                  <input type="text" required minLength={12} value={manualPassword} onChange={(e) => setManualPassword(e.target.value)} placeholder="TemporalSegura2026!" />
+                  <input type="password" required minLength={12} value={manualPassword} onChange={(e) => setManualPassword(e.target.value)} />
                 </label>
                 <button type="submit" className="btn btn--ocre" disabled={creatingManual}>
                   {creatingManual ? 'Activando…' : 'Activar cuenta manual'}
@@ -1107,24 +911,16 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
               </form>
             </div>
 
-            {generatedLink && (
-              <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: 10, padding: '12px 16px', fontSize: '0.85rem' }}>
-                <strong>Enlace de activación para {generatedLink.email}:</strong>{' '}
-                <code style={{ wordBreak: 'break-all' }}>{generatedLink.url}</code>
-              </div>
-            )}
-
-            {/* Cuentas y Suscripciones */}
             <section style={{ background: '#fff', borderRadius: 14, padding: 22, border: '1px solid var(--line)' }}>
-              <h3 style={{ margin: '0 0 12px', fontSize: '1.05rem' }}>Cuentas & Suscripciones Vinculadas</h3>
+              <h3 style={{ margin: '0 0 12px', fontSize: '1.05rem' }}>Cuentas & Suscripciones ({overview?.environment})</h3>
               <div style={{ overflowX: 'auto' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.84rem' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.83rem' }}>
                   <thead>
                     <tr style={{ textAlign: 'left', borderBottom: '2px solid var(--line)' }}>
                       <th style={{ padding: '8px 6px' }}>Cliente</th>
-                      <th style={{ padding: '8px 6px' }}>Pasarela / Plan</th>
+                      <th style={{ padding: '8px 6px' }}>Proveedor / Price o Plan ID</th>
                       <th style={{ padding: '8px 6px' }}>Estado</th>
-                      <th style={{ padding: '8px 6px' }}>Vencimiento</th>
+                      <th style={{ padding: '8px 6px' }}>Fin período / Acceso</th>
                       <th style={{ padding: '8px 6px' }}>Acciones</th>
                     </tr>
                   </thead>
@@ -1133,33 +929,27 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
                       <tr key={`${acc.account_id}-${acc.provider_subscription_id || 'm'}`} style={{ borderBottom: '1px solid var(--line)' }}>
                         <td style={{ padding: '9px 6px' }}>
                           <strong>{acc.email}</strong>
-                          <div style={{ fontSize: '0.76rem', color: 'var(--muted)' }}>{acc.name}</div>
+                          <div style={{ fontSize: '0.75rem', color: 'var(--muted)' }}>{acc.name}</div>
                         </td>
                         <td style={{ padding: '9px 6px' }}>
-                          <span style={{ textTransform: 'uppercase', fontWeight: 700, fontSize: '0.75rem' }}>{acc.provider}</span>
-                          {acc.plan ? ` · ${acc.plan === 'yearly' ? 'Anual' : 'Mensual'}` : ''}
+                          <strong>{acc.provider.toUpperCase()}</strong>
+                          {acc.provider_price_or_plan_id && (
+                            <div style={{ fontFamily: 'monospace', fontSize: '0.74rem', color: 'var(--muted)' }}>{acc.provider_price_or_plan_id}</div>
+                          )}
                         </td>
                         <td style={{ padding: '9px 6px' }}>
-                          {acc.is_active ? '🟢 Activa' : '🔴 Inactiva'}
-                          {!acc.has_password && ' · Pendiente contraseña'}
+                          {acc.is_active ? '🟢 Activa' : '🔴 Revocada/Inactiva'}
+                          {acc.sub_status ? ` (${acc.sub_status})` : ''}
                         </td>
                         <td style={{ padding: '9px 6px' }}>{acc.expires_at || 'Sin vencimiento'}</td>
-                        <td style={{ padding: '9px 6px', display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <td style={{ padding: '9px 6px' }}>
                           <button
                             type="button"
                             className="btn btn--secondary"
-                            style={{ padding: '4px 8px', fontSize: '0.76rem' }}
-                            onClick={() => handleGenerateActivation(acc.account_id, false)}
+                            style={{ padding: '4px 9px', fontSize: '0.76rem' }}
+                            onClick={() => handleResendActivationEmail(acc.account_id)}
                           >
-                            🔗 Copiar link activación
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn--secondary"
-                            style={{ padding: '4px 8px', fontSize: '0.76rem' }}
-                            onClick={() => handleGenerateActivation(acc.account_id, true)}
-                          >
-                            ✉️ Enviar email
+                            ✉️ Reenviar email activación
                           </button>
                         </td>
                       </tr>
@@ -1167,7 +957,7 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
                     {(!overview || overview.accounts.length === 0) && (
                       <tr>
                         <td colSpan={5} style={{ padding: 14, color: 'var(--muted)', textAlign: 'center' }}>
-                          Todavía no hay suscripciones registradas.
+                          Sin cuentas registradas en este entorno.
                         </td>
                       </tr>
                     )}
@@ -1176,17 +966,17 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
               </div>
             </section>
 
-            {/* Últimos Webhooks */}
             <section style={{ background: '#fff', borderRadius: 14, padding: 22, border: '1px solid var(--line)' }}>
-              <h3 style={{ margin: '0 0 12px', fontSize: '1.05rem' }}>Últimos Webhooks Recibidos</h3>
+              <h3 style={{ margin: '0 0 12px', fontSize: '1.05rem' }}>Auditoría de Webhooks (sin datos sensibles ni secretos)</h3>
               <div style={{ overflowX: 'auto' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.83rem' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem' }}>
                   <thead>
                     <tr style={{ textAlign: 'left', borderBottom: '2px solid var(--line)' }}>
-                      <th style={{ padding: '8px 6px' }}>Fecha</th>
-                      <th style={{ padding: '8px 6px' }}>Pasarela</th>
+                      <th style={{ padding: '8px 6px' }}>Procesado</th>
+                      <th style={{ padding: '8px 6px' }}>Proveedor</th>
                       <th style={{ padding: '8px 6px' }}>Evento</th>
-                      <th style={{ padding: '8px 6px' }}>Email / Plan detectado</th>
+                      <th style={{ padding: '8px 6px' }}>Estado procesamiento</th>
+                      <th style={{ padding: '8px 6px' }}>Detalle</th>
                       <th style={{ padding: '8px 6px' }}>Event ID</th>
                     </tr>
                   </thead>
@@ -1196,17 +986,17 @@ export function ToolsBillingAdminPanel({ onExit }: { onExit: () => void }) {
                         <td style={{ padding: '8px 6px' }}>{ev.processed_at}</td>
                         <td style={{ padding: '8px 6px', fontWeight: 700, textTransform: 'uppercase' }}>{ev.provider}</td>
                         <td style={{ padding: '8px 6px' }}><code>{ev.event_type}</code></td>
-                        <td style={{ padding: '8px 6px' }}>
-                          {ev.summary_email || '—'}
-                          {ev.summary_plan ? ` (${ev.summary_plan})` : ''}
+                        <td style={{ padding: '8px 6px', fontWeight: 700 }}>
+                          <code>{ev.processing_status}</code>
                         </td>
-                        <td style={{ padding: '8px 6px', fontFamily: 'monospace', fontSize: '0.76rem' }}>{ev.event_id}</td>
+                        <td style={{ padding: '8px 6px', color: 'var(--muted)' }}>{ev.status_reason || '—'}</td>
+                        <td style={{ padding: '8px 6px', fontFamily: 'monospace', fontSize: '0.75rem' }}>{ev.event_id}</td>
                       </tr>
                     ))}
                     {(!overview || overview.events.length === 0) && (
                       <tr>
-                        <td colSpan={5} style={{ padding: 14, color: 'var(--muted)', textAlign: 'center' }}>
-                          Aún no ingresaron eventos de webhook.
+                        <td colSpan={6} style={{ padding: 14, color: 'var(--muted)', textAlign: 'center' }}>
+                          Sin eventos recibidos en este entorno.
                         </td>
                       </tr>
                     )}

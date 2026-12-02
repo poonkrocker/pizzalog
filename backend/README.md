@@ -106,10 +106,24 @@ migration_018_tables_kind.sql          <- tipo de mesa (table / bar) para salón
 migration_019_disponibilidad_manual.sql <- switch de disponibilidad manual (abierto/cerrado)
 migration_020_pizzas_mitad.sql         <- pizzas combinables / Mitad y Mitad
 migration_021_cadetes_reparto.sql      <- repartidores/cadetes, comisión por viaje y asignación a pedidos
+migration_031_tools_accounts_workspace.sql       <- cuentas independientes y workspaces de Pizzalog Tools
+migration_034_tools_app_identity_link.sql        <- vínculo opcional Tools <-> Pizzalog App
+migration_036_tools_staging_prod_parity.sql      <- columnas de activación, versión incremental y backups de Tools
+migration_037_tools_billing_production_hardening.sql <- suscripciones, eventos atómicos de webhook, sesiones de checkout y configuración pública por entorno (staging/production)
 ```
 
-> El orden importa: correr **000 → 021 en estricto orden correlativo**. Todas son
-> acumulativas e indispensables para que el backend y frontend funcionen sin errores de columnas faltantes.
+> El orden importa: correr las migraciones en estricto orden correlativo. `migration_037_tools_billing_production_hardening.sql` es idempotente y obligatoria antes de habilitar cobros automáticos de Pizzalog Tools (la API no ejecuta `CREATE TABLE` durante requests HTTP).
+
+### 2.b Cobros automáticos de Pizzalog Tools (Paddle + Mercado Pago)
+- **Secretos privados (nunca en base de datos ni desde el navegador):** definir en variables de entorno privadas del hosting o en `config/config.local.php`:
+  - `PIZZALOG_TOOLS_ENV` (`staging` o `production`)
+  - `PADDLE_API_KEY` (`pdl_sdbx_apikey_...` en staging; `pdl_live_apikey_...` en producción)
+  - `PADDLE_WEBHOOK_SECRET` (`pdl_ntfset_...`)
+  - `MP_ACCESS_TOKEN` y `MP_WEBHOOK_SECRET`
+- **Reconciliación diaria por Cron (Ferozo / DonWeb):**
+  ```bash
+  php /ruta/a/backend/tools/reconcile_tools_billing_cli.php
+  ```
 
 ### 3. Configuración
 Copiá `config/config.example.php` a `config/config.php` y completá:

@@ -47,13 +47,18 @@ if (is_file($localConfigFile)) {
         $config = array_replace_recursive($config, $localConfig);
     }
 }
-// Permitir sobreescritura por variables de entorno del servidor
+// Permitir sobreescritura por variables de entorno privadas del servidor
 if ($envHost = getenv('PIZZALOG_DB_HOST')) $config['db']['host'] = $envHost;
 if ($envName = getenv('PIZZALOG_DB_NAME')) $config['db']['name'] = $envName;
 if ($envUser = getenv('PIZZALOG_DB_USER')) $config['db']['user'] = $envUser;
 if ($envPass = getenv('PIZZALOG_DB_PASS')) $config['db']['pass'] = $envPass;
 if ($envJwt  = getenv('PIZZALOG_JWT_SECRET')) $config['jwt']['secret'] = $envJwt;
 if ($envDs   = getenv('PIZZALOG_DEEPSEEK_API_KEY')) $config['deepseek']['api_key'] = $envDs;
+if ($envToolsEnv = getenv('PIZZALOG_TOOLS_ENV')) $config['tools']['env'] = $envToolsEnv;
+if ($envPdlApi   = getenv('PADDLE_API_KEY')) $config['paddle']['api_key'] = $envPdlApi;
+if ($envPdlSec   = getenv('PADDLE_WEBHOOK_SECRET')) $config['paddle']['webhook_secret'] = $envPdlSec;
+if ($envMpToken  = getenv('MP_ACCESS_TOKEN')) $config['mercadopago']['access_token'] = $envMpToken;
+if ($envMpSec    = getenv('MP_WEBHOOK_SECRET')) $config['mercadopago']['webhook_secret'] = $envMpSec;
 
 \Pizzalog\Core\Config::load($config);
 

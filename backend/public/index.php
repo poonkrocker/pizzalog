@@ -69,8 +69,9 @@ $router->post('/tools/auth/forgot-password', [ToolsAuthController::class, 'forgo
 $router->post('/tools/auth/reset-password', [ToolsAuthController::class, 'resetPassword']);
 $router->get('/tools/auth/me', [ToolsAuthController::class, 'me'], [$toolsAuth]);
 
-// --- Facturación & Webhooks multicanal (Paddle + Mercado Pago + LemonSqueezy legacy) ---
+// --- Facturación & Webhooks multicanal (Paddle + Mercado Pago + compatibilidad histórica) ---
 $router->get('/billing/checkout-config', [BillingWebhookController::class, 'checkoutConfig']);
+$router->post('/billing/checkout-session', [BillingWebhookController::class, 'createCheckoutSession']);
 $router->post('/billing/webhook/paddle', [BillingWebhookController::class, 'paddle']);
 $router->post('/billing/webhook/lemonsqueezy', [BillingWebhookController::class, 'lemonSqueezy']);
 $router->post('/billing/webhook/mercadopago', [BillingWebhookController::class, 'mercadoPago']);
@@ -91,6 +92,7 @@ $router->get('/tools/admin/billing/config', [ToolsAdminController::class, 'getBi
 $router->post('/tools/admin/billing/config', [ToolsAdminController::class, 'saveBillingConfig'], [$auth, $admin]);
 $router->get('/tools/admin/billing/overview', [ToolsAdminController::class, 'billingOverview'], [$auth, $admin]);
 $router->post('/tools/admin/billing/test-webhook', [ToolsAdminController::class, 'testWebhook'], [$auth, $admin]);
+$router->post('/tools/admin/billing/reconcile', [ToolsAdminController::class, 'reconcile'], [$auth, $admin]);
 $router->post('/tools/admin/billing/resend-activation', [ToolsAdminController::class, 'resendActivation'], [$auth, $admin]);
 
 // --- Categorías -------------------------------------------------------

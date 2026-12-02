@@ -28,9 +28,9 @@ function verifyPaddleSignatureJs(rawBody, signatureHeader, secret, nowSec, toler
   return hashes.some((h) => h.length === computed.length && crypto.timingSafeEqual(Buffer.from(h), Buffer.from(computed)));
 }
 
-// Paridad algorítmica exacta con BillingWebhookController::verifyMercadoPagoSignature
-function verifyMercadoPagoSignatureJs(dataId, requestId, signatureHeader, secret) {
-  if (!secret.trim() || !signatureHeader.trim()) return false;
+// Paridad algorítmica exacta con BillingWebhookController::verifyMercadoPagoSignature (exige requestId y tolerancia 5 min)
+function verifyMercadoPagoSignatureJs(dataId, requestId, signatureHeader, secret, nowSec, toleranceSec = 300) {
+  if (!secret.trim() || !signatureHeader.trim() || !requestId.trim()) return false;
   let ts = null;
   let v1 = null;
   for (const part of signatureHeader.split(',')) {
@@ -38,107 +38,160 @@ function verifyMercadoPagoSignatureJs(dataId, requestId, signatureHeader, secret
     if (k === 'ts') ts = v;
     else if (k === 'v1') v1 = v;
   }
-  if (!ts || !v1) return false;
+  if (!ts || !/^\d+$/.test(ts) || !v1) return false;
+  const tsSec = ts.length >= 13 ? Math.trunc(Number(ts) / 1000) : Number(ts);
+  if (toleranceSec > 0 && Math.abs(nowSec - tsSec) > toleranceSec) return false;
   let manifest = '';
   if (dataId) manifest += `id:${dataId.toLowerCase()};`;
-  if (requestId) manifest += `request-id:${requestId};`;
+  manifest += `request-id:${requestId.trim()};`;
   manifest += `ts:${ts};`;
   const computed = crypto.createHmac('sha256', secret.trim()).update(manifest).digest('hex');
   return v1.length === computed.length && crypto.timingSafeEqual(Buffer.from(v1), Buffer.from(computed));
 }
 
-test('Panel de Administración de Pagos & Webhooks (Paddle Internacional + Mercado Pago Nacional)', async (t) => {
-  await t.test('1. Rutas de API protegen endpoints admin con [$auth, $admin] y exponen webhook Paddle + Mercado Pago', () => {
-    const indexPhp = readRepo('backend/public/index.php');
-    assert.match(indexPhp, /'\/billing\/checkout-config'.*BillingWebhookController::class,\s*'checkoutConfig'/);
-    assert.match(indexPhp, /'\/billing\/webhook\/paddle'.*BillingWebhookController::class,\s*'paddle'/);
-    assert.match(indexPhp, /'\/billing\/webhook\/mercadopago'.*BillingWebhookController::class,\s*'mercadoPago'/);
-    assert.match(indexPhp, /'\/billing\/webhook\/lemonsqueezy'.*BillingWebhookController::class,\s*'lemonSqueezy'/);
+test('Pizzalog Tools — Cierre de producción del panel de pagos y webhooks (P0 + P1)', async (t) => {
+  await t.test('P0.1: Separación estricta staging/Sandbox vs producción, credenciales no mezcladas e insignia visible', () => {
+    const webhookCtrl = readRepo('backend/src/Controllers/BillingWebhookController.php');
+    const adminCtrl = readRepo('backend/src/Controllers/ToolsAdminController.php');
+    const adminPanel = readRepo('frontend/apps/tools/src/ToolsBillingAdminPanel.tsx');
 
+    // Entorno resuelto en servidor, jamás aceptado como parámetro libre del navegador
+    assert.ok(webhookCtrl.includes('public static function resolveServerEnvironment('));
+    assert.ok(webhookCtrl.includes('SELECT setting_key, setting_value FROM tools_billing_settings WHERE environment = ?'));
+    assert.ok(adminCtrl.includes("str_starts_with(\$paddleClientToken, 'test_')"));
+    assert.ok(adminCtrl.includes("str_starts_with(\$paddleClientToken, 'live_')"));
+    assert.ok(webhookCtrl.includes("str_starts_with(\$paddleApiKey, 'pdl_sdbx_')"));
+    assert.ok(webhookCtrl.includes("str_starts_with(\$paddleApiKey, 'pdl_live_')"));
+
+    // Simulador prohibido en modo execute cuando el servidor es production
+    assert.ok(adminCtrl.includes("\$mode === 'execute' && \$env === 'production'"));
+
+    // Insignia inequívoca en el encabezado del panel admin
+    assert.ok(adminPanel.includes('ENTORNO SERVIDOR: STAGING / PRUEBAS (SANDBOX)'));
+    assert.ok(adminPanel.includes('ENTORNO SERVIDOR: PRODUCCIÓN / COBROS REALES'));
+  });
+
+  await t.test('P0.2: Webhooks rechazan falta de secreto (503), headers ausentes (401), payload alterado y timestamp vencido (>5m)', () => {
+    const webhookCtrl = readRepo('backend/src/Controllers/BillingWebhookController.php');
+
+    // 503 cuando falta secreto de proveedor
+    const count503 = Array.from(webhookCtrl.matchAll(/Response::error\('Billing webhook not configured',\s*503\)/g)).length;
+    assert.ok(count503 >= 3, 'Paddle, Mercado Pago y legacy deben responder 503 si falta secreto');
+
+    // Mercado Pago exige AMBOS headers: HTTP_X_SIGNATURE y HTTP_X_REQUEST_ID
+    assert.ok(webhookCtrl.includes("\$mpSig === '' || \$mpReqId === '' || !self::verifyMercadoPagoSignature("));
+    assert.ok(webhookCtrl.includes('hash_equals($computed'));
+
+    const now = 1764680000;
+    const body = JSON.stringify({ event_id: 'evt_01', event_type: 'transaction.completed', data: { id: 'txn_01' } });
+    const pdlSecret = 'pdl_ntfset_prod_secret_12345';
+    const validH1 = crypto.createHmac('sha256', pdlSecret).update(`${now}:${body}`).digest('hex');
+
+    assert.equal(verifyPaddleSignatureJs(body, '', pdlSecret, now), false, 'Header ausente -> rechazado');
+    assert.equal(verifyPaddleSignatureJs(body, 'ts=123;h1=invalido', pdlSecret, now), false, 'Header inválido -> rechazado');
+    assert.equal(verifyPaddleSignatureJs(body, `ts=${now - 301};h1=${validH1}`, pdlSecret, now), false, 'Timestamp expirado (>5m) -> rechazado');
+    assert.equal(verifyPaddleSignatureJs(`${body} `, `ts=${now};h1=${validH1}`, pdlSecret, now), false, 'Payload alterado -> rechazado');
+    assert.equal(verifyPaddleSignatureJs(body, `ts=${now};h1=${validH1}`, pdlSecret, now), true, 'Firma válida dentro de ventana -> aceptada');
+
+    const mpSecret = 'mp_wh_secret_98765';
+    const mpDataId = 'PREAPPROVAL_9988';
+    const mpReq = 'req-abc-123';
+    const mpManifest = `id:${mpDataId.toLowerCase()};request-id:${mpReq};ts:${now};`;
+    const mpV1 = crypto.createHmac('sha256', mpSecret).update(mpManifest).digest('hex');
+
+    assert.equal(verifyMercadoPagoSignatureJs(mpDataId, '', `ts=${now},v1=${mpV1}`, mpSecret, now), false, 'Falta x-request-id -> rechazado');
+    assert.equal(verifyMercadoPagoSignatureJs(mpDataId, mpReq, '', mpSecret, now), false, 'Falta x-signature -> rechazado');
+    assert.equal(verifyMercadoPagoSignatureJs(mpDataId, mpReq, `ts=${now - 305},v1=${mpV1}`, mpSecret, now), false, 'Timestamp MP expirado (>5m) -> rechazado');
+    assert.equal(verifyMercadoPagoSignatureJs('OTRO_ID', mpReq, `ts=${now},v1=${mpV1}`, mpSecret, now), false, 'dataId alterado -> rechazado');
+    assert.equal(verifyMercadoPagoSignatureJs(mpDataId, mpReq, `ts=${now},v1=${mpV1}`, mpSecret, now), true, 'Firma MP válida -> aceptada');
+  });
+
+  await t.test('P0.3 y P0.4: Allowlist estricta de Price ID / Plan ID, sin fallbacks por texto, e identidad autoritativa vía API', () => {
+    const webhookCtrl = readRepo('backend/src/Controllers/BillingWebhookController.php');
+
+    // Registra ignored_unrecognized_price cuando price_id o preapproval_plan_id no coincide exactamente
+    assert.ok(webhookCtrl.includes("'ignored_unrecognized_price'"));
+    assert.ok(!webhookCtrl.includes("matchedBy = 'default_monthly'"), 'Eliminado fallback default_monthly');
+    assert.ok(!webhookCtrl.includes("matchedBy = 'reason_text'"), 'Eliminado fallback por texto reason');
+    assert.ok(webhookCtrl.includes('provider_price_or_plan_id'), 'Guarda Price ID / Plan ID exacto en suscripción');
+
+    // Identidad autoritativa desde Paddle API / MP API y estado needs_review cuando no es verificable
+    assert.ok(webhookCtrl.includes('fetchPaddleAuthoritativeCustomer'));
+    assert.ok(webhookCtrl.includes('fetchMercadoPagoAuthoritativeResource'));
+    assert.ok(webhookCtrl.includes("'needs_review'"));
+    assert.ok(!webhookCtrl.includes("\$customData['tools_email']"), 'Jamás usa custom_data.tools_email para otorgar acceso');
+  });
+
+  await t.test('P0.5 y P0.6: Checkout público sin URLs de fallback, USD 18.99 mensual único, email obligatorio y separación USD vs ARS', () => {
+    const plansModal = readRepo('frontend/apps/tools/src/CommercialPlansModal.tsx');
+    const adminPanel = readRepo('frontend/apps/tools/src/ToolsBillingAdminPanel.tsx');
+
+    // Sin URLs inventadas de ejemplo
+    assert.ok(!plansModal.includes('pay.paddle.io/pizzalog-tools-'));
+    assert.ok(!plansModal.includes('preapproval_plan_id=tools-'));
+    assert.ok(!plansModal.includes('lemonsqueezy'));
+
+    // Pricing y alcance comercial exacto: USD 18.99/mes, sin selector anual, sin cotización fija 1250, email obligatorio y sesión interna
+    assert.ok(plansModal.includes('18.99'));
+    assert.ok(!plansModal.includes('1250'), 'Eliminado cálculo ARS por cotización fija en tarjeta internacional');
+    assert.ok(!plansModal.includes('2 meses gratis'), 'Oculto selector y promesa anual');
+    assert.ok(!plansModal.includes('49.99'), 'No publica oferta de 3 meses');
+    assert.ok(plansModal.includes("toolsFetch('/billing/checkout-session'"));
+    assert.ok(plansModal.includes('disabled={!emailValid'));
+    assert.ok(plansModal.includes('Próximamente'));
+
+    // El panel admin diferencia Configuración cargada vs Validación externa real
+    assert.ok(adminPanel.includes('Configuración cargada:'));
+    assert.ok(adminPanel.includes('Validación externa real:'));
+  });
+
+  await t.test('P1: Secretos privados fuera de BD/UI, migración explícita 037 sin DDL en HTTP, idempotencia, ordenamiento y docs sin Lemon Squeezy', () => {
+    const webhookCtrl = readRepo('backend/src/Controllers/BillingWebhookController.php');
+    const adminCtrl = readRepo('backend/src/Controllers/ToolsAdminController.php');
+    const adminPanel = readRepo('frontend/apps/tools/src/ToolsBillingAdminPanel.tsx');
+    const indexPhp = readRepo('backend/public/index.php');
+
+    // Rutas protegidas [$auth, $admin] + nuevos endpoints checkout-session y reconcile
+    assert.match(indexPhp, /'\/billing\/checkout-session'.*BillingWebhookController::class,\s*'createCheckoutSession'/);
     for (const adminRoute of [
       '/tools/admin/accounts',
       '/tools/admin/billing/config',
       '/tools/admin/billing/overview',
       '/tools/admin/billing/test-webhook',
+      '/tools/admin/billing/reconcile',
       '/tools/admin/billing/resend-activation',
     ]) {
-      const matchingLines = indexPhp.split(/\r?\n/).filter((l) => l.includes(`'${adminRoute}'`));
-      assert.ok(matchingLines.length >= 1, `Debe existir la ruta ${adminRoute}`);
-      for (const line of matchingLines) {
-        assert.match(line, /\[\$auth,\s*\$admin\]/, `${adminRoute} debe exigir [$auth, $admin]`);
+      const lines = indexPhp.split(/\r?\n/).filter((l) => l.includes(`'${adminRoute}'`));
+      assert.ok(lines.length >= 1, `Ruta presente: ${adminRoute}`);
+      for (const line of lines) {
+        assert.match(line, /\[\$auth,\s*\$admin\]/);
       }
     }
-  });
 
-  await t.test('2. Firma HMAC oficial de Paddle Billing v2 (ts;h1) y Mercado Pago (x-signature) validan y rechazan adulteración/replay', () => {
-    const webhookCtrl = readRepo('backend/src/Controllers/BillingWebhookController.php');
-    assert.ok(webhookCtrl.includes('public static function verifyPaddleSignature('));
-    assert.ok(webhookCtrl.includes('public static function verifyMercadoPagoSignature('));
-    assert.ok(webhookCtrl.includes('hash_equals($computed'));
+    // Sin __construct con ensureTables() ni CREATE TABLE durante métodos HTTP
+    assert.ok(!webhookCtrl.includes('self::ensureTables('), 'Eliminado DDL implícito durante requests HTTP');
+    assert.ok(!adminCtrl.includes('ensureTables('), 'ToolsAdminController no ejecuta DDL en requests HTTP');
+    assert.ok(fs.existsSync(path.resolve(REPO_ROOT, 'backend/migrations/migration_037_tools_billing_production_hardening.sql')));
+    assert.ok(fs.existsSync(path.resolve(REPO_ROOT, 'backend/tools/reconcile_tools_billing_cli.php')));
 
-    const body = JSON.stringify({ event_id: 'evt_01', event_type: 'transaction.completed', data: { id: 'txn_01' } });
-    const paddleSecret = 'pdl_ntfset_test_secret_12345';
-    const now = 1764600000;
-    const validH1 = crypto.createHmac('sha256', paddleSecret).update(`${now}:${body}`).digest('hex');
+    // El panel admin no envía ni muestra secretos ni links de activación
+    assert.ok(!adminPanel.includes('paddle_webhook_secret_masked'));
+    assert.ok(!adminPanel.includes('activation_link'));
+    assert.ok(adminCtrl.includes('no puede guardarse desde el navegador'));
 
-    assert.equal(verifyPaddleSignatureJs(body, `ts=${now};h1=${validH1}`, paddleSecret, now), true);
-    assert.equal(verifyPaddleSignatureJs(body, `ts=${now};h1=deadbeef;h1=${validH1}`, paddleSecret, now), true, 'Soporta rotación con múltiples h1');
-    assert.equal(verifyPaddleSignatureJs(`${body} `, `ts=${now};h1=${validH1}`, paddleSecret, now), false, 'Rechaza cuerpo adulterado');
-    assert.equal(verifyPaddleSignatureJs(body, `ts=${now - 900};h1=${validH1}`, paddleSecret, now), false, 'Rechaza replay fuera de ventana');
+    // Idempotencia atómica, protección fuera de orden y estados de ciclo de vida
+    assert.ok(webhookCtrl.includes('public static function claimWebhookEvent('));
+    assert.ok(webhookCtrl.includes("'ignored_stale_event'"));
+    assert.ok(webhookCtrl.includes('public static function applySubscriptionLifecycleTransition('));
+    assert.ok(webhookCtrl.includes('public static function reconcileSubscriptions('));
 
-    const mpSecret = 'mp_wh_secret_98765';
-    const mpTs = '1764600010';
-    const mpReq = 'req-abc-123';
-    const mpDataId = 'PREAPPROVAL_9988';
-    const mpManifest = `id:${mpDataId.toLowerCase()};request-id:${mpReq};ts:${mpTs};`;
-    const mpV1 = crypto.createHmac('sha256', mpSecret).update(mpManifest).digest('hex');
-
-    assert.equal(verifyMercadoPagoSignatureJs(mpDataId, mpReq, `ts=${mpTs},v1=${mpV1}`, mpSecret), true);
-    assert.equal(verifyMercadoPagoSignatureJs('OTRO_ID', mpReq, `ts=${mpTs},v1=${mpV1}`, mpSecret), false);
-  });
-
-  await t.test('3. Seguridad de secretos: checkoutConfig nunca expone claves privadas y Admin enmascara secretos', () => {
-    const webhookCtrl = readRepo('backend/src/Controllers/BillingWebhookController.php');
-    const adminCtrl = readRepo('backend/src/Controllers/ToolsAdminController.php');
-
-    // Extraer el cuerpo de checkoutConfig()
-    const startIdx = webhookCtrl.indexOf('public function checkoutConfig(');
-    const endIdx = webhookCtrl.indexOf('public static function verifyPaddleSignature(', startIdx);
-    const checkoutConfigBody = webhookCtrl.slice(startIdx, endIdx);
-
-    assert.ok(!checkoutConfigBody.includes('paddle_webhook_secret'), 'checkoutConfig jamás debe devolver paddle_webhook_secret');
-    assert.ok(!checkoutConfigBody.includes('paddle_api_key'), 'checkoutConfig jamás debe devolver paddle_api_key');
-    assert.ok(!checkoutConfigBody.includes('mercadopago_access_token'), 'checkoutConfig jamás debe devolver mercadopago_access_token');
-    assert.ok(!checkoutConfigBody.includes('mercadopago_webhook_secret'), 'checkoutConfig jamás debe devolver mercadopago_webhook_secret');
-
-    assert.ok(adminCtrl.includes('private static function maskSecret('));
-    assert.ok(adminCtrl.includes("'paddle_webhook_secret_masked' => self::maskSecret("));
-    assert.ok(adminCtrl.includes("'mercadopago_access_token_masked' => self::maskSecret("));
-    assert.doesNotMatch(adminCtrl, /error_log\([^;]*(webhook_secret|access_token|api_key)/i);
-  });
-
-  await t.test('4. Vinculación Checkout <-> Webhook en frontend: CommercialPlansModal (Paddle + MP), ToolsBillingAdminPanel y ruta ?admin=billing', () => {
-    const plansModal = readRepo('frontend/apps/tools/src/CommercialPlansModal.tsx');
-    const adminPanel = readRepo('frontend/apps/tools/src/ToolsBillingAdminPanel.tsx');
-    const authGate = readRepo('frontend/apps/tools/src/ToolsAuthGate.tsx');
-
-    // CommercialPlansModal usa Paddle para internacional y Mercado Pago para nacional, enviando email/plan
-    assert.ok(plansModal.includes("toolsFetch('/billing/checkout-config')"));
-    assert.ok(plansModal.includes('cdn.paddle.com/paddle/v2/paddle.js'));
-    assert.ok(plansModal.includes('window.Paddle.Checkout.open'));
-    assert.ok(plansModal.includes('tools_email: cleanEmail'));
-    assert.ok(plansModal.includes('external_reference='));
-    assert.ok(plansModal.includes('Mercado Pago'));
-
-    // ToolsBillingAdminPanel incluye las 4 secciones clave y extractor automático de preapproval_plan_id
-    assert.ok(adminPanel.includes('/tools/admin/billing/config'));
-    assert.ok(adminPanel.includes('/tools/admin/billing/overview'));
-    assert.ok(adminPanel.includes('/tools/admin/billing/test-webhook'));
-    assert.ok(adminPanel.includes('/tools/admin/billing/resend-activation'));
-    assert.ok(adminPanel.includes('preapproval_plan_id='));
-
-    // Acceso desde ?admin=billing en ToolsAuthGate
-    assert.ok(authGate.includes("params.get('admin') === 'billing'") || authGate.includes(".get('admin') === 'billing'"));
-    assert.ok(authGate.includes('<ToolsBillingAdminPanel'));
+    // Ninguna guía comercial recomienda Lemon Squeezy para nuevos cobros
+    const guiaComercial = readRepo('docs/GUIA_LANZAMIENTO_COMERCIAL.md');
+    const backendReadme = readRepo('backend/README.md');
+    const toolsAccess = readRepo('docs/TOOLS_COMMERCIAL_ACCESS.md');
+    assert.ok(guiaComercial.includes('No utilizar Lemon Squeezy para nuevos cobros'));
+    assert.ok(!guiaComercial.includes('lemonSqueezyMonthlyUrl'));
+    assert.ok(backendReadme.includes('migration_037_tools_billing_production_hardening.sql'));
+    assert.ok(toolsAccess.includes('migration_037_tools_billing_production_hardening.sql'));
   });
 });

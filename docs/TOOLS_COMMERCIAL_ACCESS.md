@@ -1,21 +1,33 @@
-# Pizzalog Tools — acceso comercial inicial
+# Pizzalog Tools — Acceso Comercial y Facturación Automática
 
-Tools se distribuye como producto pago y no ofrece registro público. Cada comprador recibe una cuenta habilitada manualmente.
+Pizzalog Tools opera con cuentas comerciales aisladas por entorno (`staging` y `production`) y admite alta automática vía webhook verificado (**Paddle Billing v2** para cobros internacionales a USD 18.99/mes y **Mercado Pago** para suscripciones mensuales en ARS en Argentina), además de alta manual administrativa.
 
-## Despliegue
+## Despliegue y Migraciones
 
-1. Ejecutar una sola vez `backend/migrations/migration_031_tools_accounts_workspace.sql` sobre la base de datos de la API.
-2. Publicar el frontend de `frontend/apps/tools` con `VITE_API_URL` apuntando a la API de Pizzalog (por defecto: `https://api.pizzalog.net`).
-3. La API debe tener configurada la credencial DeepSeek en el entorno PHP mediante `PIZZALOG_DEEPSEEK_API_KEY` o en la configuración server-side existente. La credencial nunca se envía al navegador.
-4. El origen de Tools debe ser un subdominio de `pizzalog.net` o estar incluido en la lista CORS permitida.
+1. Ejecutar en orden sobre la base de datos de cada entorno:
+   - `backend/migrations/migration_031_tools_accounts_workspace.sql`
+   - `backend/migrations/migration_034_tools_app_identity_link.sql`
+   - `backend/migrations/migration_036_tools_staging_prod_parity.sql`
+   - `backend/migrations/migration_037_tools_billing_production_hardening.sql`
+2. Configurar en variables privadas del servidor o `backend/config/config.local.php` (nunca en el navegador ni en el repositorio):
+   - `PIZZALOG_TOOLS_ENV` (`staging` o `production`)
+   - `PADDLE_API_KEY` y `PADDLE_WEBHOOK_SECRET`
+   - `MP_ACCESS_TOKEN` y `MP_WEBHOOK_SECRET`
+   - `PIZZALOG_DEEPSEEK_API_KEY` (opcional para previsualización asistida de importación)
+3. Programar en el panel de Ferozo/DonWeb la reconciliación diaria:
+   ```bash
+   php backend/tools/reconcile_tools_billing_cli.php
+   ```
+
+## Consola de Administración (`/?admin=billing`)
+
+Accediendo a `https://tools.pizzalog.net/?admin=billing` (o `tools-staging` en pruebas) con un usuario `admin` de Pizzalog App se gestionan únicamente los parámetros públicos del entorno actual (`paddle_client_token`, `paddle_monthly_price_id`, `mercadopago_monthly_url`, `mercadopago_monthly_plan_id`, `mercadopago_monthly_price_ars`), el monitoreo de webhooks (`processed`, `ignored_unrecognized_price`, `ignored_stale_event`, `needs_review`) y la reconciliación bajo demanda.
 
 ## Alta manual de comprador
 
-Un administrador de Pizzalog App puede habilitar o renovar una cuenta mediante:
-
 ```http
 POST /tools/admin/accounts
-Authorization: Bearer <JWT de administrador de Pizzalog App>
+Authorization: Bearer <JWT de administrador>
 Content-Type: application/json
 ```
 
@@ -28,35 +40,23 @@ Content-Type: application/json
 }
 ```
 
-- `expires_at` es opcional; si se omite o es `null`, el acceso no tiene vencimiento automático.
-- Repetir el alta para el mismo email actualiza la contraseña, reactiva la cuenta y actualiza su vencimiento.
-- No hay endpoint de registro público ni de checkout en esta primera entrega.
+> El entorno (`staging` o `production`) lo resuelve exclusivamente el servidor según la instalación donde corre la API.
 
-## Seguridad y límites del importador
+## Endpoints Principales
 
-- Login de Tools usa una identidad separada de los usuarios operativos de App.
-- Todos los endpoints de workspace e importación requieren JWT con audiencia `pizzalog-tools` y validan la cuenta activa y su vencimiento.
-- El login limita a 10 intentos por combinación de email/IP cada 15 minutos; solo se almacenan hashes de email e IP.
-- El workspace queda aislado por `tools_account_id`; no se guarda en `localStorage`.
-- El parser del navegador solo lee valores; no ejecuta macros ni fórmulas.
-- Archivos: XLSX/CSV, hasta 20 MB, 30 hojas, 10.000 filas en total, 200 columnas por hoja, 500.000 celdas por archivo y 2.000 caracteres por celda. Si el servicio de IA no responde o se agota la cuota diaria (20 previsualizaciones/día), el sistema pasa automáticamente al motor heurístico determinístico local sin interrumpir la importación.
-- La previsualización IA requiere sesión y tiene un límite de 20 solicitudes diarias por cuenta; DeepSeek recibe solo las primeras 20 filas de cada hoja para identificar encabezados, no la planilla completa.
-- DeepSeek propone exclusivamente el mapeo de columnas. La aplicación normaliza y valida los valores de forma determinística; la persona revisa la vista previa y confirma antes de incorporar datos.
-- La importación no inserta datos en la base operativa de App.
-
-## Endpoints de Tools
-
-- `POST /tools/auth/login`
-- `GET /tools/auth/me`
-- `GET /tools/workspace`
-- `PUT /tools/workspace`
-- `POST /tools/import/preview`
-- `POST /tools/admin/accounts` (requiere administrador de App)
-
-## Cost Engine compartido
-
-- Restaurant Profit Kit y Recipe Studio construyen el mismo contrato `CostCatalog` y calculan lotes, costo unitario y precio sugerido con `@pizzalog/cost-engine`.
-- `RecipeCostingController` entrega recetas, componentes e insumos; ya no calcula costos ni precios en PHP.
-- Al guardar una receta, el panel envía snapshots calculados por Cost Engine. La API solo valida y persiste la proyección en `products.cost`; no vuelve a calcular.
-- Si una receta tiene costos faltantes o unidades no soportadas, se muestra como incompleta. No se convierte un costo ausente en cero ni se infieren equivalencias para unidades como `porción` o `bandeja`.
-- El backend conserva la expansión de ingredientes como proyección operativa para el catálogo legado; esa rutina no calcula costos ni precios.
+- Públicos de Checkout y Webhooks:
+  - `GET /billing/checkout-config` (expone `checkout_ready` calculado en servidor; cero secretos)
+  - `POST /billing/checkout-session` (valida email obligatorio y crea `checkout_session_id`)
+  - `POST /billing/webhook/paddle` (exige `Paddle-Signature` válida y `PADDLE_WEBHOOK_SECRET` configurado)
+  - `POST /billing/webhook/mercadopago` (exige `x-signature` + `x-request-id` válidos y `MP_WEBHOOK_SECRET` + `MP_ACCESS_TOKEN`)
+- Autenticación y operación de Tools:
+  - `POST /tools/auth/login`, `POST /tools/auth/activate`, `GET /tools/auth/me`
+  - `GET/POST/PUT /tools/workspace`, `GET /tools/workspace/backups`, `POST /tools/workspace/restore`
+  - `GET /tools/import/limits`, `POST /tools/import/preview`
+- Administración (`[$auth, $admin]`):
+  - `GET/POST /tools/admin/billing/config`
+  - `GET /tools/admin/billing/overview`
+  - `POST /tools/admin/billing/test-webhook`
+  - `POST /tools/admin/billing/reconcile`
+  - `POST /tools/admin/billing/resend-activation`
+  - `POST /tools/admin/accounts`

@@ -1,186 +1,99 @@
-# 🚀 Guía Definitiva de Lanzamiento Comercial — Pizzalog Tools
+# 🚀 Guía de Lanzamiento Comercial y Operación de Pagos — Pizzalog Tools
 
-Esta guía detalla todos los pasos operativos, técnicos y comerciales para comenzar a vender **Pizzalog Tools (Restaurant Profit Kit)** a nivel nacional (Argentina / Latam) e internacional.
+Esta guía detalla los pasos técnicos, de seguridad y operativos para operar cobros automáticos de **Pizzalog Tools Monthly** con **Paddle Billing v2** (internacional en USD) y **Mercado Pago** (Argentina en ARS), manteniendo separación estricta entre **Staging (Sandbox/Test)** y **Producción (Live)**.
 
----
-
-## 1. Arquitectura de Despliegue y Subdominios
-
-| Componente | URL de Producción | Directorio en Servidor (Ferozo) | Función |
-| :--- | :--- | :--- | :--- |
-| **Pizzalog Tools (SPA)** | `https://tools.pizzalog.net` | `/public_html/tools` (o subdominio apuntado a `tools/`) | Suite de costeo, masas panaderas, matriz BCG y simulador. |
-| **API Backend** | `https://api.pizzalog.net` | `/public_html/backend` (apuntado a `backend/public/`) | Autenticación, webhooks de cobro, sincronización y workspaces. |
-| **Pizzalog App / Panel** | `https://app.pizzalog.net` | `/public_html/app` | Panel TPV y administración de pedidos y cartas. |
-| **La Carta Digital** | `https://pizzalog.net/{slug}`| `/public_html/` | Menú interactivo público para clientes finales. |
+> **Nota sobre pasarelas anteriores:** No utilizar Lemon Squeezy para nuevos cobros. El endpoint histórico se conserva únicamente en modo pasivo para suscripciones previas existentes.
 
 ---
 
-## 2. Configuración Segura del Servidor (`config.local.php`)
+## 1. Alcance Comercial Vigente
 
-Tu archivo `backend/config/config.local.php` vive exclusivamente en tu servidor (está ignorado por Git y nunca se expone en repositorios). 
+- **Internacional (Paddle Billing v2):** `Pizzalog Tools Monthly` a **USD 18.99 / mes** (cobro mensual recurrente, sin trial, sin plan anual publicado por ahora).
+- **Argentina (Mercado Pago):** `Pizzalog Tools Mensual` con precio fijo mensual en **ARS** definido por negocio.
+- **Visibilidad segura (`checkout_ready`):** ningún botón de pago se muestra al público hasta que el servidor verifique que existen credenciales válidas del entorno correspondiente, el Price ID / Plan ID mensual y los secretos privados del webhook. Jamás se generan URLs de demostración o fallback.
 
-Asegurate de que contenga los siguientes bloques para habilitar pagos y envíos de correo:
+---
+
+## 2. Migraciones de Base de Datos (Obligatorias antes de habilitar pagos)
+
+La API en producción **no ejecuta `CREATE TABLE` durante solicitudes HTTP**. Ejecutá en phpMyAdmin (tanto en la base de staging como en la de producción, por separado):
+
+1. `backend/migrations/migration_031_tools_accounts_workspace.sql`
+2. `backend/migrations/migration_034_tools_app_identity_link.sql`
+3. `backend/migrations/migration_036_tools_staging_prod_parity.sql`
+4. `backend/migrations/migration_037_tools_billing_production_hardening.sql`
+
+---
+
+## 3. Secretos Privados del Servidor (`config.local.php` o Variables de Entorno)
+
+El panel web (`?admin=billing`) **jamás recibe, muestra ni guarda secretos privados**. Cargalos exclusivamente en el entorno privado del hosting o en `backend/config/config.local.php` (ignorado por Git):
 
 ```php
 <?php
-// backend/config/config.local.php
+// backend/config/config.local.php (ejemplo PRODUCCIÓN)
 return [
     'debug' => false,
 
-    'db' => [
-        'host'    => 'localhost',
-        'name'    => 'a0140456_app',
-        'user'    => 'a0140456_app',
-        'pass'    => 'TU_PASSWORD_REAL_DE_FEROZO',
-        'charset' => 'utf8mb4',
-    ],
-
-    'jwt' => [
-        'secret' => 'CLAVE_SECRETA_LARGA_DE_64_CARACTERES',
-        'issuer' => 'pizzalog',
-        'ttl'    => 28800, // 8 horas
-    ],
-
-    // Servidor de correo de tu hosting de Ferozo
-    'smtp' => [
-        'host'       => 'mail.pizzalog.net',
-        'port'       => 465,                      // Puerto seguro SSL
-        'username'   => 'no-reply@pizzalog.net',   // Casilla creada en Ferozo
-        'password'   => 'PASSWORD_DEL_BUZON',
-        'from_email' => 'no-reply@pizzalog.net',
-        'from_name'  => 'Pizzalog Tools',
-    ],
-
-    // Pasarela Internacional: LemonSqueezy
-    'lemonsqueezy' => [
-        'webhook_secret' => 'TU_WEBHOOK_SIGNING_SECRET_DE_LEMONSQUEEZY',
-    ],
-
-    // Pasarela Argentina / Latam: Mercado Pago
-    'mercadopago' => [
-        'access_token'   => 'APP_USR-TU_ACCESS_TOKEN_DE_MERCADOPAGO',
-        'webhook_secret' => 'TU_WEBHOOK_SECRET_OPCIONAL',
-    ],
-
     'tools' => [
+        'env' => 'production', // 'staging' en api-staging.pizzalog.net
         'url' => 'https://tools.pizzalog.net',
+        'api_url' => 'https://api.pizzalog.net',
     ],
 
-    'cors' => [
-        'allowed_origins' => [
-            'https://tools.pizzalog.net',
-            'https://staging.pizzalog.net',
-            'https://app.pizzalog.net',
-            'https://pizzalog.net',
-        ],
+    // Paddle Billing v2 — Claves LIVE en producción / SANDBOX en staging
+    'paddle' => [
+        'api_key'        => 'pdl_live_apikey_...', // o vía PADDLE_API_KEY
+        'webhook_secret' => 'pdl_ntfset_...',      // o vía PADDLE_WEBHOOK_SECRET
+    ],
+
+    // Mercado Pago — Credenciales productivas en producción / de prueba en staging
+    'mercadopago' => [
+        'access_token'   => 'APP_USR-...',         // o vía MP_ACCESS_TOKEN
+        'webhook_secret' => 'TU_CLAVE_X_SIGNATURE' // o vía MP_WEBHOOK_SECRET
     ],
 ];
 ```
 
----
-
-## 3. Configuración de Pasarelas de Cobro
-
-### A. LemonSqueezy (Ventas al Exterior en USD)
-
-1. **Crear Producto y Variantes:**
-   - Ingresá a tu panel de LemonSqueezy $\to$ **Store** $\to$ **Products** $\to$ **New Product**.
-   - Nombre: `Pizzalog Tools — Restaurant Profit Kit`.
-   - Tipo: **Subscription**.
-   - Creá 2 variantes:
-     - **Plan Mensual:** `$19.00 USD / mes`.
-     - **Plan Anual:** `$190.00 USD / año` (incluye 2 meses de bonificación).
-   - Copiá el enlace de checkout de cada variante (ej. `https://pizzalog.lemonsqueezy.com/buy/UUID-VARIANTE-MENSUAL`).
-
-2. **Configurar el Webhook:**
-   - En LemonSqueezy andá a **Settings** $\to$ **Webhooks** $\to$ **Add Webhook**.
-   - **Callback URL:**
-     ```
-     https://api.pizzalog.net/billing/webhook/lemonsqueezy
-     ```
-   - **Signing Secret:** Creá una clave alfanumérica y pegala en `config.local.php` en `'lemonsqueezy' => ['webhook_secret' => '...']`.
-   - **Events to send:**
-     - `subscription_created`
-     - `subscription_payment_success`
-     - `subscription_updated`
-     - `subscription_cancelled`
-     - `subscription_expired`
+### Procedimiento de Rotación de Secretos
+1. Generar el nuevo secreto de webhook o API key en Paddle / Mercado Pago.
+2. Actualizar `config.local.php` (o la variable de entorno privada) en el servidor correspondiente.
+3. Abrir `/?admin=billing` → pestaña **Diagnóstico** para confirmar firma HMAC en verde y disparar una notificación real desde el proveedor.
+4. Revocar el secreto anterior en el panel del proveedor.
 
 ---
 
-### B. Mercado Pago (Ventas en Argentina / Latam en ARS)
+## 4. Configuración Paso a Paso
 
-1. **Crear Plan de Suscripción o Link de Pago:**
-   - En Mercado Pago Developers / Panel de Suscripciones, creá un plan de cobro recurrente mensual y anual en pesos argentinos (ARS).
-   - Obtené el link de suscripción directa o el `preapproval_plan_id`.
+### A. Primero en Staging (`https://tools-staging.pizzalog.net/?admin=billing`)
+1. **Paddle Sandbox:**
+   - Crear producto `Pizzalog Tools` (categoría SaaS) y precio mensual `Pizzalog Tools Monthly` a **USD 18.99 / mes**.
+   - Crear Client-side Token Sandbox (`test_...`) y API Key Sandbox (`pdl_sdbx_apikey_...`).
+   - Configurar destino de webhook hacia `https://api-staging.pizzalog.net/billing/webhook/paddle` con los eventos: `transaction.completed`, `subscription.created`, `subscription.updated`, `subscription.past_due`, `subscription.canceled`.
+   - Guardar `PADDLE_API_KEY` y `PADDLE_WEBHOOK_SECRET` en staging; cargar `test_...` y `pri_...` en el panel `?admin=billing` de staging.
+2. **Mercado Pago Test:**
+   - Crear aplicación en *Tus integraciones*, obtener credenciales de prueba, crear comprador de prueba argentino y plan mensual de prueba en ARS (`preapproval_plan_id`).
+   - Configurar webhook hacia `https://api-staging.pizzalog.net/billing/webhook/mercadopago` con `subscription_preapproval`, `subscription_authorized_payment` y `payment`.
+   - Guardar `MP_ACCESS_TOKEN` y `MP_WEBHOOK_SECRET` en staging; cargar URL, Plan ID y precio ARS en el panel de staging.
+3. Ejecutar una compra real de prueba en ambos proveedores y verificar alta en `environment = staging`, email de activación, login, idempotencia y cancelación.
 
-2. **Configurar Webhook / Notificaciones IPN:**
-   - En tu panel de Mercado Pago Developers $\to$ **Tus integraciones** $\to$ **Webhooks**.
-   - **URL de producción:**
-     ```
-     https://api.pizzalog.net/billing/webhook/mercadopago
-     ```
-   - **Eventos:** `subscription_preapproval`, `payments`.
-
----
-
-### C. Personalización de Enlaces en el Frontend sin Recompilar
-
-Podes crear un archivo `tools/config.js` en tu servidor (o editarlo vía FTP) con tus links reales y teléfono de WhatsApp:
-
-```javascript
-// tools/config.js (opcional en el servidor)
-window.__PIZZALOG_TOOLS_CONFIG__ = {
-  lemonSqueezyMonthlyUrl: "https://pizzalog.lemonsqueezy.com/buy/TU_VARIANTE_MENSUAL",
-  lemonSqueezyYearlyUrl: "https://pizzalog.lemonsqueezy.com/buy/TU_VARIANTE_ANUAL",
-  mercadoPagoMonthlyUrl: "https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_plan_id=TU_PLAN_MENSUAL",
-  mercadoPagoYearlyUrl: "https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_plan_id=TU_PLAN_ANUAL",
-  whatsappPhone: "54911XXXXXXXX", // Tu WhatsApp real de atención
-  supportEmail: "soporte@pizzalog.net"
-};
-```
+### B. Paso a Producción (`https://tools.pizzalog.net/?admin=billing`)
+1. Crear objetos **nuevos** en Paddle Live (`live_...`, `pri_...`, `pdl_live_apikey_...`) y Mercado Pago Producción (Sandbox y Live no comparten IDs ni claves).
+2. Apuntar webhooks productivos a:
+   - `https://api.pizzalog.net/billing/webhook/paddle`
+   - `https://api.pizzalog.net/billing/webhook/mercadopago`
+3. Cargar secretos únicamente en el servidor de producción (`PIZZALOG_TOOLS_ENV=production`).
+4. Habilitar un proveedor por vez (primero Paddle, verificar compra real controlada, luego Mercado Pago).
 
 ---
 
-## 4. El Ciclo de Vida del Cliente Post-Pago
+## 5. Ciclo de Vida de Acceso y Reconciliación Diaria
 
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Cliente as Gastronómico
-    participant MP_LS as LemonSqueezy / Mercado Pago
-    participant API as Backend (api.pizzalog.net)
-    participant SMTP as Mailer SMTP (mail.pizzalog.net)
-    participant Tools as Pizzalog Tools (tools.pizzalog.net)
-
-    Cliente->>MP_LS: Completa pago de suscripción
-    MP_LS->>API: POST /billing/webhook/... (con payload y firma)
-    API->>API: Valida firma, crea cuenta en tools_accounts y genera activation_token
-    API->>SMTP: Envía email HTML con botón de activación
-    SMTP-->>Cliente: Email: "¡Bienvenido a Pizzalog Tools! Activá tu cuenta"
-    Cliente->>Tools: Clic en https://tools.pizzalog.net/?activate=TOKEN
-    Tools->>Tools: Detecta token y muestra pantalla "Crear contraseña"
-    Tools->>API: POST /tools/auth/activate
-    API-->>Tools: Devuelve JWT y sesión activa
-    Tools->>Cliente: Acceso total al Restaurant Profit Kit
-```
-
----
-
-## 5. Captación de Clientes y Modo Demo en Vivo (CRO)
-
-Para maximizar la conversión de visitantes a suscriptores:
-
-1. **Explorar Demo sin Registro:**
-   En la pantalla de acceso de `tools.pizzalog.net`, cualquier interesado puede hacer clic en **«🚀 Explorar Demo en Vivo (Sin Registro)»**. 
-   Esto le abre instantáneamente la pizzería de ejemplo *«Il Forno»* para que pueda:
-   - Probar cómo se calculan las masas con Biga o Poolish y el porcentaje panadero.
-   - Ajustar los deslizadores del **Simulador de Rentabilidad** y ver el Punto de Equilibrio en tiempo real.
-   - Filtrar los cuadrantes de la **Matriz Kasavana-Smith (Ingeniería de Menú)**.
-   - Probar el **Actualizador Rápido de Precios con Listas de Proveedores**.
-
-2. **Garantía Incondicional de 7 Días:**
-   Se comunica explícitamente en el checkout y en el modal de planes que el cliente puede solicitar el 100% de reintegro dentro de los primeros 7 días si el software no se ajusta a su pizzería.
-
-3. **Copia de Seguridad y Portabilidad Absoluta:**
-   El usuario puede descargar en cualquier momento una copia completa en `.json` o su propio archivo Excel `.xlsx`, garantizándole que sus fórmulas y recetas son siempre de su propiedad.
+- **Renovación:** extiende `expires_at` con la fecha real del proveedor sin enviar emails de activación duplicados a cuentas que ya definieron contraseña.
+- **Cancelación:** conserva el acceso activo hasta `current_period_end`; una vez vencida esa fecha, bloquea el login automáticamente.
+- **Mora (`past_due`):** otorga 3 días de gracia para reintentos de cobro antes de bloquear el acceso.
+- **Reembolso / Contracargo (`refund` / `chargeback`):** revoca el acceso de inmediato (`is_active = 0`).
+- **Tarea programada (Cron diario en Ferozo):**
+  ```bash
+  php /home/USUARIO/public_html/backend/tools/reconcile_tools_billing_cli.php
+  ```
