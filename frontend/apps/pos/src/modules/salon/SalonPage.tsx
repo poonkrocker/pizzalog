@@ -34,8 +34,8 @@ export function SalonPage() {
   const area = areas.find((a) => a.id === activeArea) ?? null;
 
   async function tapTable(t: FloorTable) {
-    if (t.kind === 'bar') {
-      // Una barra tiene varias cuentas: se elige o se abre desde su panel.
+    if (t.kind === 'bar' || t.open_count > 1) {
+      // Una barra (o una mesa con cuenta bis) tiene varias cuentas: se elige desde su panel.
       setBarFor(t);
       return;
     }
@@ -157,8 +157,11 @@ export function SalonPage() {
             }}
           >
             {filteredAccounts.map((s) => {
+              const isBareBis = Boolean(s.label && /^bis(\s+\d+)?$/i.test(s.label.trim()));
               const accountName = s.label
-                ? s.label
+                ? isBareBis && s.tables_label
+                  ? `Mesa ${s.tables_label} · ${s.label}`
+                  : s.label
                 : s.tables_label
                   ? `Mesa ${s.tables_label}`
                   : `Cuenta #${s.id}`;
@@ -195,7 +198,7 @@ export function SalonPage() {
                         {accountName}
                       </strong>
                       <small style={{ color: 'var(--muted)', fontSize: 12 }}>
-                        {s.tables_label && s.label ? `Mesa ${s.tables_label} · ` : ''}
+                        {s.tables_label && s.label && !isBareBis ? `Mesa ${s.tables_label} · ` : ''}
                         {s.opened_at
                           ? new Date(s.opened_at.replace(' ', 'T')).toLocaleTimeString('es-AR', {
                               hour: '2-digit',
@@ -286,7 +289,7 @@ export function SalonPage() {
                 onClick={() => void tapTable(t)}
               >
                 <span className="floor-table__label">{t.label}</span>
-                {t.kind === 'bar' && t.open_count > 0 && (
+                {((t.kind === 'bar' && t.open_count > 0) || t.open_count > 1) && (
                   <span className="floor-table__count">{t.open_count}</span>
                 )}
               </button>

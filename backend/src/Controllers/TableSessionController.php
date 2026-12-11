@@ -232,6 +232,48 @@ class TableSessionController
     }
 
     /**
+     * POST /table-sessions/{id}/split-off — separa productos a una cuenta "bis"
+     * de la misma mesa, para cobrarlos por separado. No imprime comanda.
+     * Body: { items: [ { item_id, qty }, ... ] }
+     * Pueden hacerlo administradores, encargados y cajeros; los meseros no.
+     */
+    public function splitOff(Request $req): void
+    {
+        $role = (string) ($req->auth['role'] ?? '');
+        if (!in_array($role, ['admin', 'manager', 'cashier'], true)) {
+            Response::error('Tu usuario no puede separar cuentas', 403);
+        }
+
+        $bid     = (int) $req->auth['business_id'];
+        $id      = (int) $req->param('id');
+        $session = $this->repo->getSession($bid, $id);
+        if (!$session) {
+            Response::error('Cuenta no encontrada', 404);
+        }
+        if (!$this->repo->isOpen($session)) {
+            Response::error('La cuenta no está abierta', 422);
+        }
+
+        $items = $req->input('items', []);
+        $items = is_array($items) ? $items : [];
+
+        try {
+            $res = $this->repo->splitOffItems($bid, (int) $req->auth['user_id'], $id, $items);
+        } catch (\InvalidArgumentException $e) {
+            Response::error($e->getMessage(), 422);
+        } catch (\Throwable $e) {
+            error_log('split-off falló: ' . $e->getMessage());
+            Response::error('No se pudo separar la cuenta', 500);
+        }
+
+        Response::ok([
+            'session'       => $this->repo->getSessionDetail($bid, $id),
+            'new_session'   => $this->repo->getSessionDetail($bid, $res['new_session_id']),
+            'source_closed' => $res['source_closed'],
+        ], 201);
+    }
+
+    /**
      * POST /table-sessions/{id}/close — cobra y cierra la cuenta.
      */
     public function close(Request $req): void

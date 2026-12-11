@@ -11,6 +11,11 @@ export interface RoundItemInput {
   note?: string;
 }
 
+export interface SplitOffItemInput {
+  item_id: number;
+  qty: number;
+}
+
 export interface CloseSplit {
   item_ids: number[];
   payment_method: string;
@@ -68,6 +73,12 @@ export function tablesApi(client: ApiClient) {
       client.post<{ session: TableSession }>(`/table-sessions/${targetId}/merge`, {
         source_session_id: sourceId,
       }),
+    /** Separa productos de la cuenta a una cuenta bis de la misma mesa (sin comanda). */
+    splitOff: (sessionId: number, items: SplitOffItemInput[]) =>
+      client.post<{ session: TableSession; new_session: TableSession; source_closed: boolean }>(
+        `/table-sessions/${sessionId}/split-off`,
+        { items },
+      ),
     close: (
       sessionId: number,
       body: {

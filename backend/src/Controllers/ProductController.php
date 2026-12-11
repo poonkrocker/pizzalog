@@ -87,9 +87,29 @@ class ProductController
         );
         $stmt->execute([$bid]);
 
+        // Unidades vendidas en los últimos 30 días: el POS las usa para poner
+        // arriba las más pedidas. Una sola consulta agregada, no una por producto.
+        $cutoff   = (new \DateTimeImmutable('-30 days'))->format('Y-m-d H:i:s');
+        $soldStmt = Database::pdo()->prepare(
+            "SELECT si.product_id, SUM(si.quantity) AS units
+               FROM sale_items si
+               JOIN sales s ON s.id = si.sale_id
+              WHERE s.business_id = ? AND s.status = 'completed'
+                AND si.product_id IS NOT NULL
+                AND s.created_at >= ?
+              GROUP BY si.product_id"
+        );
+        $soldStmt->execute([$bid, $cutoff]);
+        $sold = [];
+        foreach ($soldStmt->fetchAll() as $r) {
+            $sold[(int) $r['product_id']] = (float) $r['units'];
+        }
+
         $products = [];
         foreach ($stmt->fetchAll() as $row) {
-            $products[] = $this->hydrate($bid, $row);
+            $product = $this->hydrate($bid, $row);
+            $product['sold_30d'] = $sold[(int) $row['id']] ?? 0.0;
+            $products[] = $product;
         }
 
         Response::ok(['products' => $products]);

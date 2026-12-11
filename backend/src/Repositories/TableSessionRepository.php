@@ -573,6 +573,226 @@ class TableSessionRepository
         }
     }
 
+    // --- Separar ítems a una cuenta "bis" -----------------------------
+
+    /**
+     * Mueve ítems (admite cantidades parciales) de una cuenta abierta a una
+     * cuenta nueva "bis" que comparte la(s) misma(s) mesa(s). Es la única
+     * operación que permite dos cuentas abiertas en una mesa que no es barra.
+     *
+     * - Los descuentos viajan con el ítem (se copian todas sus columnas).
+     * - No se imprime nada: las rondas de la cuenta nueva son "espejo" de las
+     *   originales y conservan su estado y su printed_at. Así, lo que Cocina
+     *   todavía no terminó sigue a la vista y lo ya servido no reaparece.
+     * - Si la cuenta de origen queda sin ítems activos se cierra sin generar
+     *   una venta ($0, 0 productos).
+     *
+     * @param array<int, array{item_id:int, qty:int}> $moves
+     * @return array{new_session_id:int, source_closed:bool}
+     * @throws \InvalidArgumentException con mensajes pensados para quien usa el POS
+     */
+    public function splitOffItems(int $bid, int $userId, int $sessionId, array $moves): array
+    {
+        $pdo = Database::pdo();
+        $pdo->beginTransaction();
+        try {
+            $stmt = $pdo->prepare(
+                'SELECT id, status, label FROM table_sessions
+                  WHERE id = ? AND business_id = ? FOR UPDATE'
+            );
+            $stmt->execute([$sessionId, $bid]);
+            $session = $stmt->fetch();
+            if (!$session) {
+                throw new \InvalidArgumentException('Cuenta no encontrada');
+            }
+            if (!in_array($session['status'], self::OPEN_STATES, true)) {
+                throw new \InvalidArgumentException('La cuenta no está abierta');
+            }
+
+            // Cantidad a mover por ítem (si un ítem viene repetido se suma).
+            $want = [];
+            foreach ($moves as $m) {
+                $itemId = (int) ($m['item_id'] ?? 0);
+                $qty    = (int) ($m['qty'] ?? 0);
+                if ($itemId <= 0 || $qty <= 0) {
+                    throw new \InvalidArgumentException('Producto o cantidad inválidos');
+                }
+                $want[$itemId] = ($want[$itemId] ?? 0) + $qty;
+            }
+            if ($want === []) {
+                throw new \InvalidArgumentException('Elegí al menos un producto para separar');
+            }
+
+            // Ítems a mover (bloqueados), todos deben pertenecer a esta cuenta.
+            $ids  = array_keys($want);
+            $in   = implode(',', array_fill(0, count($ids), '?'));
+            $stmt = $pdo->prepare(
+                "SELECT * FROM table_round_items
+                  WHERE business_id = ? AND session_id = ? AND status = 'ordered' AND id IN ($in)
+                  ORDER BY id FOR UPDATE"
+            );
+            $stmt->execute([$bid, $sessionId, ...$ids]);
+            $items = [];
+            foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                $items[(int) $row['id']] = $row;
+            }
+            foreach ($want as $itemId => $qty) {
+                if (!isset($items[$itemId])) {
+                    throw new \InvalidArgumentException('Un producto ya no está en la cuenta (¿lo anuló otra persona?)');
+                }
+                if ($qty > (int) $items[$itemId]['qty']) {
+                    throw new \InvalidArgumentException('No se puede separar más cantidad de la que tiene la cuenta');
+                }
+            }
+
+            // Rondas de origen de esos ítems.
+            $roundIds = array_values(array_unique(array_map(
+                static fn(array $r): int => (int) $r['round_id'],
+                $items
+            )));
+            $rin  = implode(',', array_fill(0, count($roundIds), '?'));
+            $stmt = $pdo->prepare(
+                "SELECT id, number, status, printed_at FROM table_rounds
+                  WHERE business_id = ? AND id IN ($rin) ORDER BY number FOR UPDATE"
+            );
+            $stmt->execute([$bid, ...$roundIds]);
+            $rounds = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+
+            // Cuenta nueva sobre las mismas mesas (se saltea validateTablesFree
+            // a propósito: esta es la excepción permitida).
+            $tableIds = $this->getSessionTableIds($sessionId);
+            $label    = $this->bisLabel($pdo, $bid, $session['label'] ?? null, $tableIds);
+            $pdo->prepare(
+                "INSERT INTO table_sessions (business_id, status, party_size, label, opened_by, note)
+                 VALUES (?, 'open', NULL, ?, ?, ?)"
+            )->execute([$bid, $label, $userId, 'Separada de la cuenta #' . $sessionId]);
+            $newId = (int) $pdo->lastInsertId();
+
+            $st = $pdo->prepare('INSERT INTO session_tables (session_id, table_id) VALUES (?, ?)');
+            foreach ($tableIds as $tid) {
+                $st->execute([$newId, $tid]);
+            }
+
+            // Una ronda espejo por cada ronda de origen: mismo estado, misma
+            // marca de impresión (printed_at NULL queda NULL: no se imprime).
+            $mirror = [];
+            $n      = 0;
+            $ri     = $pdo->prepare(
+                'INSERT INTO table_rounds (business_id, session_id, number, status, note, created_by, printed_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)'
+            );
+            foreach ($rounds as $r) {
+                $n++;
+                $ri->execute([
+                    $bid, $newId, $n, $r['status'],
+                    'Movida desde la cuenta #' . $sessionId, $userId, $r['printed_at'],
+                ]);
+                $mirror[(int) $r['id']] = (int) $pdo->lastInsertId();
+            }
+
+            // Mover (completo) o partir (parcial) cada ítem.
+            $moveAll  = $pdo->prepare('UPDATE table_round_items SET session_id = ?, round_id = ? WHERE id = ? AND business_id = ?');
+            $reduce   = $pdo->prepare('UPDATE table_round_items SET qty = qty - ? WHERE id = ? AND business_id = ?');
+            foreach ($want as $itemId => $qty) {
+                $row      = $items[$itemId];
+                $newRound = $mirror[(int) $row['round_id']];
+                if ($qty === (int) $row['qty']) {
+                    $moveAll->execute([$newId, $newRound, $itemId, $bid]);
+                    continue;
+                }
+                $reduce->execute([$qty, $itemId, $bid]);
+                $copy = $row;
+                unset($copy['id']);
+                $copy['session_id'] = $newId;
+                $copy['round_id']   = $newRound;
+                $copy['qty']        = $qty;
+                $cols = array_keys($copy);
+                $pdo->prepare(
+                    'INSERT INTO table_round_items (`' . implode('`,`', $cols) . '`) VALUES ('
+                    . implode(',', array_fill(0, count($cols), '?')) . ')'
+                )->execute(array_values($copy));
+            }
+
+            // Rondas de origen que quedaron vacías y seguían en Cocina: sus
+            // ítems ahora figuran en la ronda espejo, no deben quedar fantasmas.
+            $left = $pdo->prepare("SELECT COUNT(*) FROM table_round_items WHERE round_id = ? AND status = 'ordered'");
+            $done = $pdo->prepare(
+                "UPDATE table_rounds SET status = 'served',
+                        note = LEFT(CONCAT(COALESCE(note, ''), ' [movida a la cuenta #" . $newId . "]'), 255)
+                  WHERE id = ? AND business_id = ?"
+            );
+            foreach ($rounds as $r) {
+                $left->execute([(int) $r['id']]);
+                if ((int) $left->fetchColumn() === 0
+                    && in_array($r['status'], ['pending', 'preparing', 'ready'], true)) {
+                    $done->execute([(int) $r['id'], $bid]);
+                }
+            }
+
+            // Cuenta de origen vacía: se cierra como cobrada en $0, sin venta.
+            $stmt = $pdo->prepare("SELECT COUNT(*) FROM table_round_items WHERE session_id = ? AND status = 'ordered'");
+            $stmt->execute([$sessionId]);
+            $sourceClosed = (int) $stmt->fetchColumn() === 0;
+            if ($sourceClosed) {
+                $pdo->prepare(
+                    "UPDATE table_sessions
+                        SET status = 'closed', closed_at = NOW(),
+                            note = LEFT(CONCAT(COALESCE(note, ''), ' [vacía: productos movidos a #" . $newId . "]'), 255)
+                      WHERE id = ? AND business_id = ?"
+                )->execute([$sessionId, $bid]);
+            }
+
+            $pdo->commit();
+            return ['new_session_id' => $newId, 'source_closed' => $sourceClosed];
+        } catch (\Throwable $e) {
+            $pdo->rollBack();
+            throw $e;
+        }
+    }
+
+    /** Nombre de la cuenta nueva: "Bis", "Bis 2"… sin colisionar con cuentas abiertas existentes. */
+    private function bisLabel(\PDO $pdo, int $bid, ?string $sourceLabel, array $tableIds): string
+    {
+        $base = trim((string) preg_replace('/\s*·?\s*Bis(\s+\d+)?$/iu', '', trim((string) $sourceLabel)));
+        $taken = [];
+        if ($tableIds !== []) {
+            $in   = implode(',', array_fill(0, count($tableIds), '?'));
+            $stmt = $pdo->prepare(
+                "SELECT DISTINCT s.label
+                   FROM table_sessions s
+                   JOIN session_tables st ON st.session_id = s.id
+                  WHERE s.business_id = ? AND s.status IN ('open', 'bill_requested')
+                    AND s.label IS NOT NULL AND st.table_id IN ($in)"
+            );
+            $stmt->execute([$bid, ...$tableIds]);
+            foreach ($stmt->fetchAll(\PDO::FETCH_COLUMN) as $lbl) {
+                $taken[strtolower(trim((string) $lbl))] = true;
+            }
+        } else {
+            $stmt = $pdo->prepare(
+                "SELECT DISTINCT s.label
+                   FROM table_sessions s
+                  WHERE s.business_id = ? AND s.status IN ('open', 'bill_requested')
+                    AND s.label IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM session_tables st WHERE st.session_id = s.id)"
+            );
+            $stmt->execute([$bid]);
+            foreach ($stmt->fetchAll(\PDO::FETCH_COLUMN) as $lbl) {
+                $taken[strtolower(trim((string) $lbl))] = true;
+            }
+        }
+
+        $idx = 1;
+        do {
+            $suffix    = $idx === 1 ? 'Bis' : 'Bis ' . $idx;
+            $raw       = $base !== '' ? $base . ' · ' . $suffix : $suffix;
+            $candidate = preg_match('/^.{0,60}/us', $raw, $m) === 1 ? $m[0] : substr($raw, 0, 60);
+            $idx++;
+        } while (isset($taken[strtolower($candidate)]) && $idx < 100);
+
+        return $candidate;
+    }
+
     // --- Cierre -------------------------------------------------------
 
     /**

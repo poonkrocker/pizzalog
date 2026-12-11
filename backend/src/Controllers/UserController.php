@@ -11,7 +11,7 @@ use Pizzalog\Core\Response;
  */
 class UserController
 {
-    private const ROLES = ['admin', 'manager', 'cashier', 'kitchen'];
+    private const ROLES = ['admin', 'manager', 'cashier', 'kitchen', 'waiter'];
     private static bool $ensured = false;
 
     public function __construct()
@@ -42,6 +42,14 @@ class UserController
             $emailCol = $pdo->query("SHOW COLUMNS FROM users LIKE 'email'")->fetch();
             if ($emailCol && isset($emailCol['Null']) && strtoupper((string) $emailCol['Null']) === 'NO') {
                 $pdo->exec("ALTER TABLE users MODIFY email VARCHAR(120) NULL");
+            }
+
+            // Asegurar que el ENUM de role admita 'waiter' (migración 038) incluso antes de correrla manualmente
+            $roleCol = $pdo->query("SHOW COLUMNS FROM users LIKE 'role'")->fetch();
+            if ($roleCol && isset($roleCol['Type']) && stripos((string) $roleCol['Type'], 'waiter') === false) {
+                $pdo->exec(
+                    "ALTER TABLE users MODIFY COLUMN role ENUM('admin','manager','cashier','kitchen','waiter') NOT NULL DEFAULT 'cashier'"
+                );
             }
 
             // Si un usuario existente no tiene username pero tiene email, inicializar username con la parte antes de @

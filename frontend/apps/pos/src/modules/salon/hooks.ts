@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { CloseSplit, PaymentSlice, RoundItemInput } from '@pizzalog/shared';
+import type { CloseSplit, PaymentSlice, RoundItemInput, SplitOffItemInput } from '@pizzalog/shared';
 import { useApi } from '@/lib/auth';
 
 // Plano en vivo: se refresca solo para reflejar mesas que se ocupan o liberan.
@@ -91,6 +91,21 @@ export function useCloseSession() {
         note: input.note,
       }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['floor'] }),
+  });
+}
+
+export function useSplitOff() {
+  const api = useApi();
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { sessionId: number; items: SplitOffItemInput[] }) =>
+      api.tables.splitOff(input.sessionId, input.items),
+    onSuccess: (_d, vars) => {
+      qc.invalidateQueries({ queryKey: ['session', vars.sessionId] });
+      qc.invalidateQueries({ queryKey: ['floor'] });
+      qc.invalidateQueries({ queryKey: ['open-sessions'] });
+      qc.invalidateQueries({ queryKey: ['kitchen'] });
+    },
   });
 }
 

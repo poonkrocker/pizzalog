@@ -43,7 +43,11 @@ export function BarSheet({ table, onClose }: { table: FloorTable; onClose: () =>
         {sessions.isLoading ? (
           <p className="muted-text">Cargando cuentas…</p>
         ) : barSessions.length === 0 ? (
-          <p className="muted-text">No hay cuentas abiertas en esta barra.</p>
+          <p className="muted-text">
+            {table.kind === 'bar'
+              ? 'No hay cuentas abiertas en esta barra.'
+              : 'No hay cuentas abiertas en esta mesa.'}
+          </p>
         ) : (
           <div className="bar-accounts">
             {barSessions.map((s, i) => (
@@ -53,7 +57,7 @@ export function BarSheet({ table, onClose }: { table: FloorTable; onClose: () =>
                 onClick={() => navigate(`/salon/${s.id}`)}
               >
                 <span className="bar-account__name">
-                  {s.label || `Cuenta ${i + 1}`}
+                  {s.label || (table.kind === 'bar' ? `Cuenta ${i + 1}` : 'Cuenta principal')}
                   {s.party_size ? (
                     <em> · {s.party_size} pers.</em>
                   ) : null}
@@ -64,7 +68,7 @@ export function BarSheet({ table, onClose }: { table: FloorTable; onClose: () =>
           </div>
         )}
 
-        {creating ? (
+        {table.kind !== 'bar' ? null : creating ? (
           <div className="bar-new">
             <input
               className="t-input"

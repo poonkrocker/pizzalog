@@ -1,0 +1,280 @@
+/*
+ * Pizzalog POS — capa "calma"
+ * Se importa DESPUÉS de retro-full-redesign.css (ver main.tsx) y lo suaviza:
+ *  - un solo acento (rojo), reservado a acciones y estado activo
+ *  - precios en ámbar/marrón cálido, no en rojo
+ *  - tarjetas planas: sin doble borde, sin sombras desplazadas, sin trama
+ *  - tipografía legible (DM Sans) para nombres/precios; Barlow solo en títulos
+ * Para volver al look anterior alcanza con quitar el import en main.tsx.
+ */
+
+/* ---------- Tokens ---------- */
+:root,
+:root[data-theme='light'] {
+  --bg: #f6f0e6;
+  --bg-deep: #ebe3d4;          /* fondo de controles segmentados */
+  --surface: #fffdf8;
+  --surface-2: #f1e9da;
+  --line: rgba(60, 42, 20, .12);
+  --text: #2b241d;
+  --muted: #6f6456;
+  --red: #b83c32;              /* acción principal (texto blanco encima) */
+  --accent-soft: rgba(184, 60, 50, .11);
+  --accent-text: #a8322a;
+  --price: #8a5a12;
+  --shadow-soft: 0 1px 2px rgba(60, 42, 20, .08);
+  --r: 14px;
+}
+:root[data-theme='dark'] {
+  --bg: #1a1614;
+  --bg-deep: #141110;
+  --surface: #26211e;
+  --surface-2: #2f2925;
+  --line: rgba(255, 244, 228, .08);
+  --text: #efe6db;             /* no blanco puro: menos deslumbre */
+  --muted: #a89c8e;
+  --red: #c8463a;
+  --accent-soft: rgba(217, 80, 63, .16);
+  --accent-text: #f1a89d;
+  --price: #e8c27a;
+  --shadow-soft: none;
+}
+
+/* ---------- Base: sin trama, sin sombras de texto ---------- */
+body {
+  background-image: none !important;
+  background-color: var(--bg) !important;
+}
+.page-title,
+.retro-home__greeting,
+.shell-wordmark,
+.retro-home__cash::before { text-shadow: none !important; }
+
+/* Títulos: Barlow condensada solo acá, un peso menos agresivo */
+h1, h2, h3, .page-title, .retro-page-heading h1 { font-weight: 700 !important; }
+
+/* ---------- Superficies: planas, borde fino, radio generoso ---------- */
+.t-btn, .back-btn, .channel-btn, .cat-tab, .product-btn, .cart, .round-card,
+.kds-card, .floor-view, .floor-table, .bar-account, .variant-pick,
+.settings__paper button, .method-btn, .qty__btn {
+  border-radius: var(--r) !important;
+  box-shadow: none !important;
+}
+.home > div[style*="grid-template-columns"] > div,
+.retro-home__tile, .retro-home__cash, .settings__block, .sheet,
+.cash-module > div[style*="background: var(--surface)"] {
+  border: 1px solid var(--line) !important;
+  border-radius: 16px !important;
+  box-shadow: none !important;
+}
+.retro-home__tile::before { height: 3px; opacity: .7; }
+.retro-home__tile::after { content: none; }
+.retro-home__welcome { border-bottom: 1px solid var(--line); }
+.retro-home__section-title::after { background: var(--line); height: 1px; }
+.retro-home__section-title { color: var(--muted) !important; letter-spacing: .1em !important; font-size: 15px !important; }
+.kds-card, .round-card { border: 1px solid var(--line) !important; border-left-width: 4px !important; }
+.overlay { background: rgba(10, 7, 5, .55) !important; }
+
+/* Botón primario: sólido, sin borde marcado ni sombra desplazada */
+.t-btn--primary, .t-btn--primary:enabled, .cart__pay:not(.method-btn), .kds-btn {
+  background: var(--red) !important;
+  color: #fff !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  font-weight: 700;
+}
+.t-btn { border: 1px solid var(--line) !important; }
+.t-btn:active, .cat-tab:active, .product-btn:active, .retro-home__tile:active {
+  transform: scale(.98) !important;
+  box-shadow: none !important;
+}
+.session__actions > .t-btn--primary:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+}
+
+/* ---------- Barra superior y navegación ---------- */
+.shell-top { border-bottom: 1px solid var(--line) !important; box-shadow: none !important; }
+.shell-top__right > a, .net-pill, .shell-logout {
+  border: 0 !important;
+  box-shadow: none !important;
+  border-radius: 999px !important;
+  background: var(--surface-2) !important;
+}
+.shell-nav { border-top: 1px solid var(--line) !important; box-shadow: none !important; }
+.nav-item { font-family: 'DM Sans', system-ui, sans-serif !important; font-weight: 600 !important; }
+.nav-item.active { color: var(--accent-text) !important; text-shadow: none !important; }
+.nav-item.active .nav-item__icon { filter: none !important; }
+
+/* ---------- Venta: canal como control segmentado ---------- */
+.channel-bar {
+  background: var(--bg-deep);
+  padding: 4px !important;
+  gap: 4px !important;
+  border-radius: 16px;
+  margin-bottom: 10px;
+}
+.channel-btn {
+  background: transparent !important;
+  border: 0 !important;
+  height: 40px !important;
+  min-height: 40px !important;
+  max-height: 40px !important;
+  color: var(--muted) !important;
+  font-family: 'DM Sans', system-ui, sans-serif !important;
+  font-size: 14px !important;
+  font-weight: 600 !important;
+  border-radius: 12px !important;
+}
+.channel-btn--active {
+  background: var(--surface) !important;
+  color: var(--text) !important;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .25) !important;
+}
+.channel-btn__icon img { image-rendering: auto; opacity: .9; }
+
+/* ---------- Venta: categorías como píldoras ---------- */
+.cat-tabs { gap: 6px !important; padding-bottom: 10px !important; }
+.cat-tab {
+  background: var(--surface-2) !important;
+  border: 1px solid transparent !important;
+  color: var(--muted) !important;
+  border-radius: 999px !important;
+  min-height: 40px !important;
+  padding: 6px 14px 6px 10px !important;
+  font-family: 'DM Sans', system-ui, sans-serif !important;
+  font-size: 13px !important;
+  font-weight: 600 !important;
+}
+.cat-tab--active {
+  background: var(--accent-soft) !important;
+  border-color: var(--red) !important;
+  color: var(--accent-text) !important;
+}
+.cat-tab .category-icon { width: 22px !important; height: 22px !important; }
+
+/* ---------- Venta: tarjetas de producto ---------- */
+.product-grid { gap: 10px !important; }
+.product-btn {
+  position: relative;
+  display: flex !important;                 /* pisa el grid de 2 columnas (ícono + texto) */
+  flex-direction: column !important;
+  align-items: stretch !important;
+  justify-content: space-between !important;
+  min-height: 78px !important;
+  padding: 12px 14px !important;
+  gap: 6px !important;
+  background: var(--surface) !important;
+  border: 1px solid var(--line) !important;
+  text-align: left !important;
+}
+/* El mismo ícono repetido en cada tarjeta no informa nada: fuera */
+.product-btn__illustration { display: none !important; }
+.product-btn__details { gap: 6px !important; width: 100%; flex: 1; justify-content: space-between; }
+.product-btn__name {
+  font-family: 'DM Sans', system-ui, sans-serif !important;
+  font-size: 15px !important;
+  font-weight: 600 !important;
+  line-height: 1.25;
+  color: var(--text) !important;
+  letter-spacing: 0;
+}
+.product-btn__price {
+  font-family: 'DM Sans', system-ui, sans-serif !important;
+  font-size: 15px !important;
+  font-weight: 600 !important;
+  font-variant-numeric: tabular-nums;
+  color: var(--price) !important;           /* ya no rojo */
+}
+/* Indicador "mantener para opciones": un punto discreto en vez de una línea de texto */
+.product-btn__more {
+  position: absolute;
+  top: 8px;
+  right: 12px;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+  letter-spacing: 1px;
+  opacity: .7;
+  pointer-events: none;
+}
+
+/* ---------- Pedido (carrito) ---------- */
+.cart {
+  background: var(--surface) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 18px 18px 0 0 !important;
+}
+.cart__head { background: transparent !important; border-bottom: 1px solid var(--line) !important; }
+.cart__toggle-title, .cart__desktop-title {
+  font-family: 'DM Sans', system-ui, sans-serif !important;
+  font-weight: 600 !important;
+  font-size: 15px !important;
+}
+.cart__toggle-total, .cart__total strong {
+  font-family: 'DM Sans', system-ui, sans-serif !important;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700 !important;
+  font-size: 20px !important;
+}
+.cart--empty .cart__toggle-total, .cart--empty .cart__toggle-title { color: var(--muted) !important; }
+.cart:not(.cart--empty) .cart__toggle-total { color: var(--price) !important; }
+.cart:not(.cart--empty) { border-color: var(--red) !important; }
+.cart-line { border-bottom: 1px solid var(--line) !important; }
+.cart__defer, .qty__btn { background: var(--surface-2) !important; border: 1px solid var(--line) !important; }
+
+/* Campos */
+.t-field input, .t-input, select.t-input {
+  border-radius: 10px !important;
+  box-shadow: none !important;
+  border: 1px solid var(--line) !important;
+}
+
+@media (max-width: 819px) {
+  .product-btn { min-height: 74px !important; padding: 11px 12px !important; }
+  .product-btn__name { font-size: 15px !important; }
+  .product-btn__price { font-size: 15px !important; }
+  .cart { max-height: min(44vh, 360px) !important; }
+}
+
+/* ---------- Pizza de la semana: fija arriba y apenas destacada ---------- */
+.product-btn--featured {
+  grid-column: 1 / -1;                       /* ocupa todo el ancho de la grilla */
+  background: var(--accent-soft) !important;
+  border-color: var(--red) !important;
+  min-height: 72px !important;
+}
+.product-btn__tag {
+  font-family: 'DM Sans', system-ui, sans-serif;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: var(--accent-text);
+}
+
+/* ---------- Separar a otra cuenta (hoja) ---------- */
+.split-off__list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 12px 0;
+  max-height: 46vh;
+  overflow-y: auto;
+}
+.split-off__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.split-off__row.is-picked { border-color: var(--red); background: var(--accent-soft); }
+.split-off__info { display: flex; flex-direction: column; min-width: 0; }
+.split-off__name { font-weight: 600; font-size: 15px; color: var(--text); }
+.split-off__price { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.split-off__stepper { display: flex; align-items: center; gap: 10px; }
+.split-off__stepper .t-btn { min-width: 44px; min-height: 44px; padding: 0; font-size: 20px; line-height: 1; }
+.split-off__stepper strong { min-width: 22px; text-align: center; font-variant-numeric: tabular-nums; }

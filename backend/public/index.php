@@ -294,6 +294,7 @@ $router->post('/table-sessions/{id}/rounds', [TableSessionController::class, 'ad
 $router->post('/table-sessions/{id}/request-bill', [TableSessionController::class, 'requestBill'], [$auth]);
 $router->put('/table-sessions/{id}/tables', [TableSessionController::class, 'setTables'], [$auth]);
 $router->post('/table-sessions/{id}/merge', [TableSessionController::class, 'merge'], [$auth]);
+$router->post('/table-sessions/{id}/split-off', [TableSessionController::class, 'splitOff'], [$auth]);
 $router->post('/table-sessions/{id}/close', [TableSessionController::class, 'close'], [$auth]);
 $router->post('/table-sessions/{id}/cancel', [TableSessionController::class, 'cancel'], [$auth, $manage]);
 $router->put('/table-sessions/{id}/items/{itemId}/discount', [TableSessionController::class, 'discountItem'], [$auth]);

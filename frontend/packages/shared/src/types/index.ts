@@ -1,6 +1,6 @@
 // Entidades del dominio, espejando los contratos del backend Pizzalog.
 
-export type Role = 'admin' | 'manager' | 'cashier' | 'kitchen';
+export type Role = 'admin' | 'manager' | 'cashier' | 'kitchen' | 'waiter';
 
 export interface User {
   id: number;
@@ -58,6 +58,8 @@ export interface Product {
   is_secret: number;
   is_vegan_opt: number;
   badge_text: string | null;
+  /** Unidades vendidas en los últimos 30 días (solo en el listado /products). */
+  sold_30d?: number;
   visible_days: WeekDay[] | null;   // null = todos los días
   visible_from: string | null;      // 'HH:MM' — null = sin restricción
   visible_until: string | null;     // 'HH:MM' — si es < visible_from, cruza medianoche

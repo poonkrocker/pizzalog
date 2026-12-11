@@ -740,7 +740,15 @@ export function StaffPage() {
                       )}
                     </td>
                     <td>
-                      {u.role === 'admin' ? 'Administrador' : u.role === 'manager' ? 'Encargado' : 'Empleado / Cajero'}
+                      {u.role === 'admin'
+                        ? 'Administrador'
+                        : u.role === 'manager'
+                          ? 'Encargado'
+                          : u.role === 'waiter'
+                            ? 'Mesero'
+                            : u.role === 'kitchen'
+                              ? 'Cocina'
+                              : 'Empleado / Cajero'}
                     </td>
                     <td>
                       <span className={`badge ${u.can_use_pos === 1 ? 'badge--accent' : ''}`}>
@@ -1230,6 +1238,8 @@ export function StaffPage() {
                 onChange={(e) => setURole(e.target.value as Role)}
               >
                 <option value="cashier">Empleado / Cajero</option>
+                <option value="waiter">Mesero</option>
+                <option value="kitchen">Cocina</option>
                 <option value="manager">Encargado</option>
                 <option value="admin">Administrador (Acceso Total)</option>
               </select>

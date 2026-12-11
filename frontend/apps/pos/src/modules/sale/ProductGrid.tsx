@@ -1,6 +1,7 @@
 import { useRef } from 'react';
 import { formatARS, type Product } from '@pizzalog/shared';
 import { CategoryIcon } from '@/assets/icons/CategoryIcon';
+import { gridDisplayName, isWeeklyPizza, useSaleOrder } from './productOrder';
 
 interface Props {
   products: Product[];
@@ -119,14 +120,25 @@ function ProductGridItem({
 
   const hasBasePrice = Boolean(product.price && Number(product.price) > 0);
   const activeVariants = (product.variants ?? []).filter((v) => v.is_active === 1);
-  const minVariantPrice = activeVariants.length > 0
-    ? Math.min(...activeVariants.map((v) => Number(v.price) || 0).filter((p) => p > 0))
-    : 0;
+  const positiveVariantPrices = activeVariants
+    .map((v) => Number(v.price) || 0)
+    .filter((p) => p > 0);
+  const minVariantPrice = positiveVariantPrices.length > 0 ? Math.min(...positiveVariantPrices) : 0;
+
+  const weekly = isWeeklyPizza(product);
+  const shownName = weekly
+    ? activeVariants.length === 1
+      ? activeVariants[0]?.label ?? product.name
+      : product.has_variants === 1 && activeVariants.length > 1
+        ? 'Ver opciones'
+        : product.name
+    : gridDisplayName(product.name, categoryName);
 
   return (
     <button
       type="button"
-      className="product-btn"
+      className={weekly ? 'product-btn product-btn--featured' : 'product-btn'}
+      aria-label={product.name}
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
@@ -144,40 +156,36 @@ function ProductGridItem({
           <CategoryIcon name={categoryName} size={36} />
         )}
       </span>
+      {product.has_variants === 1 && hasBasePrice && (
+        <span className="product-btn__more" aria-label="Mantener presionado para ver opciones" title="Mantener presionado para ver opciones">
+          •••
+        </span>
+      )}
       <span className="product-btn__details">
-        <span className="product-btn__name">{product.name}</span>
+        {weekly && <span className="product-btn__tag">★ Pizza de la semana</span>}
+        <span className="product-btn__name">{shownName}</span>
         <span className="product-btn__price">
           {hasBasePrice
             ? formatARS(product.price)
             : minVariantPrice > 0
-            ? `Desde ${formatARS(minVariantPrice)}`
+            ? activeVariants.length === 1
+              ? formatARS(minVariantPrice)
+              : `Desde ${formatARS(minVariantPrice)}`
             : formatARS(product.price)}
         </span>
-        {product.has_variants === 1 && (
-          <span
-            style={{
-              fontSize: '11px',
-              color: 'var(--muted)',
-              display: 'block',
-              marginTop: '2px',
-              opacity: 0.8,
-            }}
-          >
-            {hasBasePrice ? 'Mantener p/ opciones' : 'Elegir opción'}
-          </span>
-        )}
       </span>
     </button>
   );
 }
 
 export function ProductGrid({ products, onAdd, categoryName }: Props) {
+  const ordered = useSaleOrder(products);
   if (products.length === 0) {
     return <p className="grid-empty">No hay productos en esta categoría.</p>;
   }
   return (
     <div className="product-grid">
-      {products.map((p) => (
+      {ordered.map((p) => (
         <ProductGridItem key={p.id} product={p} onAdd={onAdd} categoryName={categoryName} />
       ))}
     </div>

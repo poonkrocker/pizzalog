@@ -5,7 +5,9 @@ import { useCurrentCashSession } from '@/modules/cash/hooks';
 import { dispatchComandas, getPrinterSettings, tryPrint } from '@/print/printer';
 import { accountTicket } from '@/print/tickets';
 import { useCatalog } from '@/modules/sale/hooks';
+import { useAuth } from '@/lib/auth';
 import { AddRoundSheet } from './AddRoundSheet';
+import { SplitOffSheet } from './SplitOffSheet';
 import {
   useCancelSession,
   useCloseSession,
@@ -25,6 +27,9 @@ export function SessionPage() {
   const { id } = useParams();
   const sessionId = id ? Number(id) : null;
   const session = useSession(sessionId);
+  const { user } = useAuth();
+  // Separar cuentas: admin, encargado y cajero. Los meseros no (lo valida también el backend).
+  const canSplitOff = !!user && ['admin', 'manager', 'cashier'].includes(user.role);
   const requestBill = useRequestBill();
   const closeSession = useCloseSession();
   const cancelSession = useCancelSession();
@@ -111,6 +116,7 @@ export function SessionPage() {
   }
 
   const [addOpen, setAddOpen] = useState(false);
+  const [splitOpen, setSplitOpen] = useState(false);
   const [payOpen, setPayOpen] = useState(false);
   const [showGlobalDiscount, setShowGlobalDiscount] = useState(false);
   const [discountPct, setDiscountPct] = useState<number>(0);
@@ -301,10 +307,10 @@ export function SessionPage() {
       </div>
 
       <div className="session__rounds">
-        {rounds.length === 0 ? (
+        {rounds.filter((r) => r.items.length > 0).length === 0 ? (
           <p className="cart__empty">Todavía no hay comandas.</p>
         ) : (
-          rounds.map((r) => (
+          rounds.filter((r) => r.items.length > 0).map((r) => (
             <div key={r.id} className="round-card">
               <div className="round-card__head" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <span>Comanda {r.number}</span>
@@ -409,6 +415,16 @@ export function SessionPage() {
           >
             🖨️ Cuenta
           </button>
+          {canSplitOff && (
+            <button
+              className="t-btn method-btn"
+              disabled={allActiveItems.length === 0}
+              onClick={() => setSplitOpen(true)}
+              title="Mover productos a una cuenta bis para cobrarlos por separado"
+            >
+              ↗ Separar
+            </button>
+          )}
           <button className="t-btn method-btn method-btn--danger" onClick={() => void doCancel()}>
             Cancelar cuenta
           </button>
@@ -421,6 +437,17 @@ export function SessionPage() {
           </button>
         </div>
       </div>
+
+      {splitOpen && canSplitOff && (
+        <SplitOffSheet
+          session={s}
+          onClose={() => setSplitOpen(false)}
+          onDone={(newId) => {
+            setSplitOpen(false);
+            navigate(`/salon/${newId}`);
+          }}
+        />
+      )}
 
       {addOpen && (
         <AddRoundSheet
