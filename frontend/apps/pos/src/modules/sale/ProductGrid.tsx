@@ -1,6 +1,5 @@
 import { useRef } from 'react';
 import { formatARS, type Product } from '@pizzalog/shared';
-import { CategoryIcon } from '@/assets/icons/CategoryIcon';
 import { gridDisplayName, isWeeklyPizza, useSaleOrder } from './productOrder';
 
 interface Props {
@@ -149,13 +148,6 @@ function ProductGridItem({
       onClick={handleClick}
       style={{ userSelect: 'none', WebkitUserSelect: 'none' }}
     >
-      <span className="product-btn__illustration" aria-hidden="true">
-        {categoryName && /pizza/i.test(categoryName) ? (
-          <img src="/category-icons/porcion-pizza.svg" alt="" />
-        ) : (
-          <CategoryIcon name={categoryName} size={36} />
-        )}
-      </span>
       {product.has_variants === 1 && hasBasePrice && (
         <span className="product-btn__more" aria-label="Mantener presionado para ver opciones" title="Mantener presionado para ver opciones">
           •••

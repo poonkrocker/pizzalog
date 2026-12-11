@@ -6,13 +6,121 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
     />
-    <meta name="theme-color" content="#D73828" />
+    <meta name="theme-color" content="#b83c32" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
     <link rel="icon" href="/favicon.ico" sizes="any" />
     <link rel="apple-touch-icon" href="/pizzalog-icon-192.png" />
     <link rel="manifest" href="/site.webmanifest" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <title>Pizzalog TPV</title>
+    <script>
+      // Polyfills tempranos para Android 8.0/8.1 Oreo con WebView sin actualizar (Chromium 61–72).
+      // Deben correr antes de cargar cualquier módulo ES (React Query v5 y Dexie v4 leen globalThis/queueMicrotask/AbortController al inicializar).
+      (function () {
+        if (typeof window !== 'undefined' && typeof window.globalThis === 'undefined') {
+          window.globalThis = window;
+        }
+        if (typeof window !== 'undefined' && typeof window.queueMicrotask !== 'function') {
+          window.queueMicrotask = function (cb) {
+            Promise.resolve()
+              .then(cb)
+              .catch(function (err) {
+                setTimeout(function () {
+                  throw err;
+                }, 0);
+              });
+          };
+        }
+        if (typeof window !== 'undefined' && typeof window.AbortController === 'undefined') {
+          var FakeSignal = function () {
+            this.aborted = false;
+            this._listeners = [];
+          };
+          FakeSignal.prototype.addEventListener = function (type, fn) {
+            if (type === 'abort' && typeof fn === 'function') this._listeners.push(fn);
+          };
+          FakeSignal.prototype.removeEventListener = function (type, fn) {
+            if (type === 'abort') {
+              this._listeners = this._listeners.filter(function (l) {
+                return l !== fn;
+              });
+            }
+          };
+          var FakeController = function () {
+            this.signal = new FakeSignal();
+          };
+          FakeController.prototype.abort = function () {
+            if (this.signal.aborted) return;
+            this.signal.aborted = true;
+            var evt = { type: 'abort', target: this.signal };
+            if (typeof this.signal.onabort === 'function') this.signal.onabort(evt);
+            var list = this.signal._listeners.slice();
+            for (var i = 0; i < list.length; i++) list[i](evt);
+          };
+          window.AbortSignal = FakeSignal;
+          window.AbortController = FakeController;
+        }
+        if (!Array.prototype.flat) {
+          Array.prototype.flat = function (depth) {
+            var d = depth === undefined ? 1 : Number(depth) || 0;
+            var out = [];
+            (function flatten(arr, cur) {
+              for (var i = 0; i < arr.length; i++) {
+                if (Array.isArray(arr[i]) && cur > 0) flatten(arr[i], cur - 1);
+                else out.push(arr[i]);
+              }
+            })(this, d);
+            return out;
+          };
+        }
+        if (!Array.prototype.flatMap) {
+          Array.prototype.flatMap = function (fn, thisArg) {
+            return Array.prototype.map.call(this, fn, thisArg).flat(1);
+          };
+        }
+        if (!Object.fromEntries) {
+          Object.fromEntries = function (entries) {
+            var obj = {};
+            var arr = Array.from(entries);
+            for (var i = 0; i < arr.length; i++) {
+              var pair = arr[i];
+              if (pair != null) obj[pair[0]] = pair[1];
+            }
+            return obj;
+          };
+        }
+        if (!Object.hasOwn) {
+          Object.hasOwn = function (obj, prop) {
+            return Object.prototype.hasOwnProperty.call(obj, prop);
+          };
+        }
+        if (!String.prototype.replaceAll) {
+          String.prototype.replaceAll = function (search, replacement) {
+            if (search instanceof RegExp) return this.replace(search, replacement);
+            return this.split(String(search)).join(String(replacement));
+          };
+        }
+        if (typeof Promise !== 'undefined' && !Promise.prototype.finally) {
+          Promise.prototype.finally = function (onFinally) {
+            var P = this.constructor;
+            return this.then(
+              function (value) {
+                return P.resolve(typeof onFinally === 'function' ? onFinally() : undefined).then(function () {
+                  return value;
+                });
+              },
+              function (reason) {
+                return P.resolve(typeof onFinally === 'function' ? onFinally() : undefined).then(function () {
+                  throw reason;
+                });
+              }
+            );
+          };
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

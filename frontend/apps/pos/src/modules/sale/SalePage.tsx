@@ -891,7 +891,7 @@ export function SalePage() {
       )}
 
       {result && (
-        <div className="overlay">
+        <div className="overlay overlay--center">
           <div className="sheet sheet--result">
             <div className={`result-icon${result.kind === 'queued' ? ' result-icon--queued' : ''}`}>
               {result.kind === 'queued' ? '⏳' : '✓'}
