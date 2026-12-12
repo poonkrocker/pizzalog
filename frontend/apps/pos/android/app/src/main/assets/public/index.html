@@ -16,8 +16,8 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <title>Pizzalog TPV</title>
     <script>
-      // Polyfills tempranos para Android 8.0/8.1 Oreo con WebView sin actualizar (Chromium 61–72).
-      // Deben correr antes de cargar cualquier módulo ES (React Query v5 y Dexie v4 leen globalThis/queueMicrotask/AbortController al inicializar).
+      // Polyfills tempranos para Android 8.x Oreo con WebView sin actualizar (Chromium 61-72).
+      // Deben correr antes de cargar cualquier modulo ES (React Query v5 y Dexie v4 leen globalThis/queueMicrotask/AbortController al inicializar).
       (function () {
         if (typeof window !== 'undefined' && typeof window.globalThis === 'undefined') {
           window.globalThis = window;
@@ -121,8 +121,8 @@
         }
       })();
     </script>
-    <script type="module" crossorigin src="/assets/index-3nsyIlCy.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-nwz_UmKm.css">
+    <script type="module" charset="utf-8" crossorigin src="/assets/index-CpWmYLVj.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-CDDbUYZK.css">
   </head>
   <body>
     <div id="root"></div>
