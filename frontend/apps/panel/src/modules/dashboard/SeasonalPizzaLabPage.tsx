@@ -182,6 +182,7 @@ export function SeasonalPizzaLabPage() {
   const qc = useQueryClient();
 
   const [tab, setTab] = useState<LabTab>('ranking');
+  const [exportYear, setExportYear] = useState(new Date().getFullYear());
   const [from, setFrom] = useState(yearsAgo(4));
   const [to, setTo] = useState(today());
 
@@ -1188,6 +1189,36 @@ export function SeasonalPizzaLabPage() {
       />
 
       <div style={{ display: 'flex', justifyContent: 'flex-end', margin: '0 0 1rem' }}>
+        <select
+          aria-label="Año a exportar"
+          value={exportYear}
+          onChange={(e) => setExportYear(Number(e.target.value))}
+          style={{ marginRight: '0.5rem', padding: '0.4rem' }}
+        >
+          {Array.from({ length: new Date().getFullYear() - 2021 }, (_, i) => new Date().getFullYear() - i).map((y) => (
+            <option key={y} value={y}>{y}</option>
+          ))}
+        </select>
+        <button
+          type="button"
+          style={{ ...btnSecondary, marginRight: '0.5rem' }}
+          onClick={async () => {
+            try {
+              const data = await api.analytics.exportSeasonalPizzas({ year: exportYear });
+              const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `pizzas_semana_${data.anio ?? exportYear}.json`;
+              a.click();
+              URL.revokeObjectURL(url);
+            } catch (err) {
+              window.alert(err instanceof Error ? err.message : 'No se pudo exportar.');
+            }
+          }}
+        >
+          📤 Exportar año (JSON)
+        </button>
         <button type="button" style={btnSecondary} onClick={() => setTab('importar')}>
           📥 Importar pizzas desde CSV
         </button>

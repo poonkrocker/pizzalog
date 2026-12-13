@@ -93,6 +93,10 @@ export function analyticsApi(client: ApiClient) {
       client.get<ProductTrendsResponse>(`/analytics/product-trends${queryStr(params)}`),
     productsList: () =>
       client.get<{ products: ProductListItem[] }>('/analytics/products-list'),
+    exportSeasonalPizzas: (params?: { year?: number; cutoff?: string }) =>
+      client.get<Record<string, unknown>>(
+        `/analytics/seasonal-pizzas/export${params ? '?' + new URLSearchParams(Object.entries(params).filter(([, v]) => v != null).map(([k, v]) => [k, String(v)])).toString() : ''}`,
+      ),
     seasonalPizzas: (params?: { from?: string; to?: string }) =>
       client.get<{
         parent_product_id: number | null;

@@ -125,6 +125,134 @@ class SeasonalPizzaController
         Response::ok(['parent_product_id'=>$parentId,'from'=>$from,'to'=>$to,'variants'=>$variants,'recipes'=>$recipes]);
     }
 
+    /**
+     * Exporta las pizzas de la semana cargadas en el Laboratorio como JSON
+     * (misma estructura que pizzas_semana_<anio>_<slug>.json). Semanas Jueves a Domingo.
+     * GET /analytics/seasonal-pizzas/export?year=2026&cutoff=YYYY-MM-DD
+     */
+    public function export(Request $req): void
+    {
+        $bid=(int)$req->auth['business_id'];
+        $year=(int)($req->query['year']??date('Y'));
+        if($year<2000||$year>2100){Response::error('Año inválido.',422);return;}
+        $cutoff=trim((string)($req->query['cutoff']??($year<(int)date('Y')?"$year-12-31":date('Y-m-d'))));
+        if(!preg_match('/^\d{4}-\d{2}-\d{2}$/',$cutoff)){Response::error('Fecha de corte inválida.',422);return;}
+        $pdo=Database::pdo();
+        self::ensureTables($pdo);
+
+        $b=$pdo->prepare("SELECT name FROM businesses WHERE id=?");
+        $b->execute([$bid]); $bizName=(string)($b->fetchColumn()?:'');
+        $p=$pdo->prepare("SELECT id FROM products WHERE business_id=? AND name='Pizza de la semana' LIMIT 1");
+        $p->execute([$bid]); $parentId=(int)($p->fetchColumn()?:0);
+
+        $tz=new \DateTimeZone('America/Argentina/Cordoba');
+        $d=static fn(string $x):\DateTimeImmutable=>new \DateTimeImmutable($x,$tz);
+        // Semana 1 = primer jueves del año (el JSON de referencia arranca el 01/01/2026, jueves).
+        $first=$d("$year-01-01");
+        $first=$first->modify('+'.((4-(int)$first->format('N')+7)%7).' days');
+        $weekOf=static function(\DateTimeImmutable $day) use ($first):int{
+            return (int)floor(($day->getTimestamp()-$first->getTimestamp())/604800)+1;
+        };
+        $weekStart=static fn(int $n):\DateTimeImmutable=>$first->modify('+'.(($n-1)*7).' days');
+
+        $rows=[];
+        if($parentId){
+            $sql="SELECT pv.id AS variant_id,pv.label,pv.price,pv.is_active,svr.recipe_id,
+                         rs.name AS recipe_name,rs.price AS recipe_price
+                    FROM product_variants pv
+               LEFT JOIN seasonal_pizza_variant_recipes svr ON svr.business_id=pv.business_id AND svr.variant_id=pv.id
+               LEFT JOIN recipe_studio_recipes rs ON rs.id=svr.recipe_id AND rs.business_id=svr.business_id
+                   WHERE pv.business_id=? AND pv.product_id=?";
+            $q=$pdo->prepare($sql);$q->execute([$bid,$parentId]);$rows=$q->fetchAll(\PDO::FETCH_ASSOC);
+        }
+        $ingQ=$pdo->prepare("SELECT COALESCE(s.name,r2.name) AS name
+                FROM recipe_studio_components c
+           LEFT JOIN supplies s ON s.id=c.supply_id
+           LEFT JOIN recipe_studio_recipes r2 ON r2.id=c.component_recipe_id
+               WHERE c.business_id=? AND c.recipe_id=? ORDER BY c.sort_order,c.id");
+        $perQ=$pdo->prepare("SELECT start_date,end_date,verified,notes FROM seasonal_pizza_variant_periods
+               WHERE business_id=? AND variant_id=? ORDER BY start_date");
+        $cut=$d($cutoff);
+        $pizzas=[];
+        foreach($rows as $r){
+            $perQ->execute([$bid,(int)$r['variant_id']]);
+            $periods=$perQ->fetchAll(\PDO::FETCH_ASSOC);
+            $ings=[];
+            if($r['recipe_id']){
+                $ingQ->execute([$bid,(int)$r['recipe_id']]);
+                $ings=array_values(array_filter(array_map('trim',$ingQ->fetchAll(\PDO::FETCH_COLUMN)),'strlen'));
+            }
+            $name=(string)$r['label'];
+            $price=(float)$r['price']>0?(float)$r['price']:((float)($r['recipe_price']??0)>0?(float)$r['recipe_price']:null);
+            if($price!==null&&floor($price)==$price)$price=(int)$price;
+            $desc=count($ings)?ucfirst(mb_strtolower(implode(', ',array_slice($ings,0,-1)))).(count($ings)>1?' y ':'').mb_strtolower(end($ings)).'.':null;
+            if(count($ings)===1)$desc=$ings[0].'.';
+            // Una entrada por semana (Jue–Dom) en que estuvo disponible, como en el archivo de referencia.
+            $weeks=[];
+            foreach($periods as $per){
+                $s=$d($per['start_date']);$e=$per['end_date']?$d($per['end_date']):$cut;
+                if($e>$cut)$e=$cut;
+                if((int)$e->format('Y')<$year||(int)$s->format('Y')>$year)continue;
+                for($n=max(1,$weekOf($s));$n<=$weekOf($e)&&$n<=60;$n++){
+                    $ws=$weekStart($n);$we=$ws->modify('+3 days');
+                    if($we<$s||$ws>$e||(int)$ws->format('Y')!==$year)continue;
+                    $weeks[$n]=['ws'=>$ws,'we'=>$we,'note'=>$per['notes']];
+                }
+            }
+            foreach($weeks as $n=>$w){
+                $pizzas[]=[
+                    'semana_inicio'=>$w['ws']->format('Y-m-d'),
+                    'semana_fin'=>$w['we']->format('Y-m-d'),
+                    'nombre'=>$name,
+                    'ingredientes'=>$ings,
+                    'descripcion'=>$desc,
+                    'precio'=>$price,
+                    'fuentes'=>['web_db'],
+                    'fecha_maps'=>null,
+                    'fecha_web_art'=>null,
+                    'db_id'=>(int)$r['variant_id'],
+                    'image_url'=>null,
+                    'notas'=>$w['note']?:null,
+                    'numero_semana_jue_dom_2026'=>$n,
+                ];
+            }
+        }
+        usort($pizzas,static fn($a,$b)=>[$a['semana_inicio'],$a['nombre']]<=>[$b['semana_inicio'],$b['nombre']]);
+
+        // Semanas transcurridas sin pizza cargada y semanas restantes del año.
+        $done=array_flip(array_column($pizzas,'numero_semana_jue_dom_2026'));
+        $lastWeek=min($weekOf($cut),60);
+        $fmt=static fn(\DateTimeImmutable $a,\DateTimeImmutable $b):string=>
+            ['','Lun','Mar','Mié','Jue','Vie','Sáb','Dom'][(int)$a->format('N')].' '.$a->format('d/m').' al '
+            .['','Lun','Mar','Mié','Jue','Vie','Sáb','Dom'][(int)$b->format('N')].' '.$b->format('d/m/Y');
+        $missing=[];$rest=[];
+        for($n=1;$n<=60;$n++){
+            $ws=$weekStart($n);if((int)$ws->format('Y')!==$year)break;
+            $we=$ws->modify('+3 days');
+            $item=['numero_semana_jue_dom_2026'=>$n,'semana_inicio'=>$ws->format('Y-m-d'),
+                   'semana_fin'=>$we->format('Y-m-d'),'rango_legible'=>$fmt($ws,$we)];
+            if($ws<=$cut){ if(!isset($done[$n])) $missing[]=$item+['motivo_conocido'=>null]; }
+            else $rest[]=$item;
+        }
+        Response::ok([
+            'pizzeria'=>$bizName,
+            'anio'=>$year,
+            'criterio_semana'=>'Jueves a Domingo',
+            'zona_horaria'=>'America/Argentina/Cordoba (UTC-3)',
+            'fecha_corte'=>$cutoff,
+            'resumen'=>[
+                'total_semanas_transcurridas_2026'=>max(0,count($missing)+count($done)),
+                'total_pizzas_registradas'=>count($pizzas),
+                'total_semanas_faltantes_a_la_fecha'=>count($missing),
+                'semanas_operativas_faltantes'=>count($missing),
+                'semanas_restantes_anio'=>count($rest),
+            ],
+            'semanas_faltantes'=>$missing,
+            'semanas_restantes_2026'=>$rest,
+            'pizzas_de_la_semana'=>$pizzas,
+        ]);
+    }
+
     public function linkRecipe(Request $req): void
     {
         $bid=(int)$req->auth['business_id'];$variantId=(int)$req->param('variant_id');
