@@ -39,6 +39,34 @@ return [
         'driver' => 'stub',
     ],
 
+    // Seguridad del módulo de Facturación en Lotes (/api/billing/*).
+    'billing' => [
+        'session_ttl'     => 60 * 60 * 8,
+        'allowed_roles'   => getenv('PIZZALOG_BILLING_ALLOWED_ROLES') ?: 'admin,manager',
+        'cookie_samesite' => getenv('PIZZALOG_BILLING_COOKIE_SAMESITE') ?: 'Lax',
+        // Opcionales para confirmación step-up además de la contraseña de usuario:
+        'op_pin_hash'     => getenv('PIZZALOG_BILLING_OP_PIN_HASH') ?: '',
+        'totp_secret'     => getenv('PIZZALOG_BILLING_TOTP_SECRET') ?: '',
+    ],
+
+    // Facturación en Lotes CSV Mercado Pago -> ARCA (WSAA / WSFEv1).
+    // Por defecto opera en dry_run=true y environment='homo'.
+    // Para emitir en producción exige explícitamente environment='prod' Y allow_prod=true.
+    'arca_batch' => [
+        'environment'           => getenv('PIZZALOG_ARCA_ENV') ?: 'homo',
+        'allow_prod'            => false,
+        'dry_run_default'       => true,
+        'cuit'                  => getenv('PIZZALOG_ARCA_CUIT') ?: '',
+        'pto_vta'               => (int) (getenv('PIZZALOG_ARCA_PTO_VTA') ?: 1),
+        'cbte_tipo'             => (int) (getenv('PIZZALOG_ARCA_CBTE_TIPO') ?: 11), // 11=Factura C, 6=Factura B
+        'cert_path'             => getenv('PIZZALOG_ARCA_CERT_PATH') ?: '',         // ruta fuera del docroot (.crt)
+        'key_path'              => getenv('PIZZALOG_ARCA_KEY_PATH') ?: '',          // ruta fuera del docroot (.key)
+        'key_passphrase'        => getenv('PIZZALOG_ARCA_KEY_PASSPHRASE') ?: '',
+        'cache_dir'             => getenv('PIZZALOG_ARCA_CACHE_DIR') ?: '/tmp/pizzalog_arca_ta',
+        'seed_operation_ids'    => getenv('PIZZALOG_BILLING_SEED_OPERATION_IDS') ?: '195544828476',
+        'loyverse_hook_enabled' => false, // Adaptador solo-lectura desactivado por defecto
+    ],
+
     // Servidor SMTP para envío de emails transaccionales (Ferozo / hosting).
     'smtp' => [
         'host'       => 'mail.pizzalog.net',

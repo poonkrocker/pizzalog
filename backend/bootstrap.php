@@ -59,6 +59,21 @@ if ($envPdlApi   = getenv('PADDLE_API_KEY')) $config['paddle']['api_key'] = $env
 if ($envPdlSec   = getenv('PADDLE_WEBHOOK_SECRET')) $config['paddle']['webhook_secret'] = $envPdlSec;
 if ($envMpToken  = getenv('MP_ACCESS_TOKEN')) $config['mercadopago']['access_token'] = $envMpToken;
 if ($envMpSec    = getenv('MP_WEBHOOK_SECRET')) $config['mercadopago']['webhook_secret'] = $envMpSec;
+if ($envArcaEnv  = getenv('PIZZALOG_ARCA_ENV')) $config['arca_batch']['environment'] = $envArcaEnv;
+if (($envArcaProd = getenv('PIZZALOG_ARCA_ALLOW_PROD')) !== false) $config['arca_batch']['allow_prod'] = $envArcaProd;
+if (($envArcaDry  = getenv('PIZZALOG_ARCA_DRY_RUN')) !== false) $config['arca_batch']['dry_run_default'] = $envArcaDry;
+if ($envArcaCuit = getenv('PIZZALOG_ARCA_CUIT')) $config['arca_batch']['cuit'] = $envArcaCuit;
+if ($envArcaPv   = getenv('PIZZALOG_ARCA_PTO_VTA')) $config['arca_batch']['pto_vta'] = (int) $envArcaPv;
+if ($envArcaTipo = getenv('PIZZALOG_ARCA_CBTE_TIPO')) $config['arca_batch']['cbte_tipo'] = (int) $envArcaTipo;
+if ($envArcaCert = getenv('PIZZALOG_ARCA_CERT_PATH')) $config['arca_batch']['cert_path'] = $envArcaCert;
+if ($envArcaKey  = getenv('PIZZALOG_ARCA_KEY_PATH')) $config['arca_batch']['key_path'] = $envArcaKey;
+if ($envArcaPass = getenv('PIZZALOG_ARCA_KEY_PASSPHRASE')) $config['arca_batch']['key_passphrase'] = $envArcaPass;
+if ($envArcaDir  = getenv('PIZZALOG_ARCA_CACHE_DIR')) $config['arca_batch']['cache_dir'] = $envArcaDir;
+if ($envSeedIds  = getenv('PIZZALOG_BILLING_SEED_OPERATION_IDS')) $config['arca_batch']['seed_operation_ids'] = $envSeedIds;
+if (($envLoyHook = getenv('PIZZALOG_BILLING_LOYVERSE_HOOK_ENABLED')) !== false) $config['arca_batch']['loyverse_hook_enabled'] = $envLoyHook;
+if ($envPinHash  = getenv('PIZZALOG_BILLING_OP_PIN_HASH')) $config['billing']['op_pin_hash'] = $envPinHash;
+if ($envTotpSec  = getenv('PIZZALOG_BILLING_TOTP_SECRET')) $config['billing']['totp_secret'] = $envTotpSec;
+if ($envRoles    = getenv('PIZZALOG_BILLING_ALLOWED_ROLES')) $config['billing']['allowed_roles'] = $envRoles;
 
 \Pizzalog\Core\Config::load($config);
 

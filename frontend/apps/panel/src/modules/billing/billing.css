@@ -1,0 +1,335 @@
+/* ============================================================
+   Pizzalog · Facturación en Lotes ARCA (Estética Retro-Editorial 90s/2000s)
+   ============================================================ */
+
+.retro-billing {
+  --paper: #f4ecd8;
+  --paper-alt: #ebe0c7;
+  --ink: #1d1a18;
+  --ink-muted: #5a5248;
+  --rule: #231f20;
+  --stamp-red: #b9291e;
+  --stamp-green: #1d6b3b;
+  --stamp-amber: #a85c00;
+  --stamp-blue: #004e92;
+  --mono: ui-monospace, 'SFMono-Regular', 'Cascadia Mono', 'Courier New', monospace;
+
+  color: var(--ink);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.retro-window {
+  background: var(--paper);
+  border: 2px solid var(--rule);
+  box-shadow: 4px 4px 0 #100e0d;
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.retro-titlebar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  background: #231f20;
+  color: var(--paper);
+  border-bottom: 2px solid var(--rule);
+  font-family: var(--mono);
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.retro-titlebar__left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 700;
+}
+
+.retro-led {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1px solid #000;
+  display: inline-block;
+}
+.retro-led--green { background: #3ddc84; }
+.retro-led--amber { background: #fdb740; }
+.retro-led--red { background: #ff4d40; }
+
+.retro-body {
+  padding: 16px;
+}
+
+.retro-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+}
+
+.retro-kpi {
+  background: var(--paper-alt);
+  border: 1.5px solid var(--rule);
+  padding: 10px 12px;
+}
+
+.retro-kpi__label {
+  font-family: var(--mono);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-muted);
+  margin-bottom: 4px;
+}
+
+.retro-kpi__value {
+  font-family: var(--mono);
+  font-size: 18px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.retro-stamp {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border: 1.5px solid currentColor;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.retro-stamp--homo { color: var(--stamp-amber); background: #fff5db; }
+.retro-stamp--prod { color: var(--stamp-red); background: #ffe4e2; }
+.retro-stamp--dry { color: var(--stamp-blue); background: #e1f0ff; }
+.retro-stamp--ok { color: var(--stamp-green); background: #def7e5; }
+
+.retro-btn {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 8px 14px;
+  border: 2px solid var(--rule);
+  background: var(--paper-alt);
+  color: var(--ink);
+  box-shadow: 2px 2px 0 var(--rule);
+  cursor: pointer;
+}
+.retro-btn:hover:not(:disabled) {
+  transform: translate(-1px, -1px);
+  box-shadow: 3px 3px 0 var(--rule);
+}
+.retro-btn:active:not(:disabled) {
+  transform: translate(1px, 1px);
+  box-shadow: 1px 1px 0 var(--rule);
+}
+.retro-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+.retro-btn--primary {
+  background: var(--stamp-red);
+  color: #fff;
+}
+.retro-btn--dark {
+  background: #231f20;
+  color: var(--paper);
+}
+
+.retro-input,
+.retro-select {
+  width: 100%;
+  background: #fffdf7;
+  border: 1.5px solid var(--rule);
+  color: var(--ink);
+  padding: 8px 10px;
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.retro-alert {
+  padding: 10px 12px;
+  border: 2px solid var(--rule);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.retro-alert--error {
+  background: #ffe4e2;
+  color: #7c140c;
+  border-color: var(--stamp-red);
+}
+.retro-alert--warn {
+  background: #fff4d6;
+  color: #6b3b00;
+  border-color: var(--stamp-amber);
+}
+.retro-alert--ok {
+  background: #dff7e6;
+  color: #104d28;
+  border-color: var(--stamp-green);
+}
+
+.retro-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.retro-tab {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+  padding: 6px 12px;
+  border: 1.5px solid var(--rule);
+  background: var(--paper-alt);
+  color: var(--ink);
+  cursor: pointer;
+}
+.retro-tab--active {
+  background: #231f20;
+  color: var(--paper);
+}
+
+/* Tabla accesible y responsiva con @container (Modern Web Guidance) */
+.retro-table-wrap {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(460px, 65vh);
+  border: 1.5px solid var(--rule);
+  background: #fffdf7;
+  container-type: inline-size;
+}
+
+.retro-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.retro-table caption {
+  text-align: left;
+  padding: 6px 10px;
+  background: var(--paper-alt);
+  border-bottom: 1.5px solid var(--rule);
+  font-weight: 700;
+  text-transform: uppercase;
+  font-size: 11px;
+}
+
+.retro-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  background: #231f20;
+  color: var(--paper);
+}
+
+.retro-table th,
+.retro-table td {
+  padding: 7px 10px;
+  border-bottom: 1px solid #cfc4ae;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.retro-table tbody tr:nth-child(even) {
+  background: #f9f3e4;
+}
+
+.retro-table tbody tr.is-excluded {
+  opacity: 0.55;
+  text-decoration: line-through;
+}
+
+@container (width < 600px) {
+  .retro-table,
+  .retro-table thead,
+  .retro-table tbody,
+  .retro-table tr,
+  .retro-table th,
+  .retro-table td {
+    display: block;
+  }
+
+  .retro-table thead {
+    display: none;
+  }
+
+  .retro-table tr {
+    border-bottom: 2px solid var(--rule);
+    padding: 6px 0;
+  }
+
+  .retro-table td {
+    border-bottom: 1px dashed #d3c7b0;
+    white-space: normal;
+  }
+
+  .retro-table td[data-label]::before {
+    content: attr(data-label) ': ';
+    font-weight: 700;
+    color: var(--ink-muted);
+  }
+}
+
+/* Modal nativo <dialog> de verificación previa a emisión */
+dialog.retro-dialog {
+  padding: 0;
+  border: 2px solid #231f20;
+  box-shadow: 6px 6px 0 #000;
+  background: #f4ecd8;
+  color: #1d1a18;
+  width: min(680px, calc(100vw - 28px));
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+}
+
+dialog.retro-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.retro-dialog::backdrop {
+  background: rgba(15, 12, 11, 0.72);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.retro-receipt {
+  background: #fffdf7;
+  border: 1.5px dashed #231f20;
+  padding: 12px 14px;
+  font-family: ui-monospace, 'SFMono-Regular', 'Courier New', monospace;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.retro-receipt__row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px dotted #c7bca5;
+  padding: 2px 0;
+}
+
+.retro-receipt__row--strong {
+  font-weight: 700;
+  border-top: 1.5px solid #231f20;
+  border-bottom: 1.5px solid #231f20;
+  margin-top: 6px;
+  padding: 5px 0;
+}

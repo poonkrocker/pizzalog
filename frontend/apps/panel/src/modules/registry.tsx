@@ -23,6 +23,7 @@ import { CustomersPage } from './customers/CustomersPage';
 import { BusinessPage } from './business/BusinessPage';
 import { ProductionPage } from './production/ProductionPage';
 import { StaffPage } from './staff/StaffPage';
+import { BillingPage } from './billing/BillingPage';
 
 // Registro central de módulos del panel.
 export const modules: ModuleDef[] = [
@@ -97,6 +98,14 @@ export const modules: ModuleDef[] = [
     roles: ['admin', 'manager'],
     element: <SalesPage />,
     icon: '\u25B0',
+  },
+  {
+    id: 'billing',
+    title: 'Facturación ARCA',
+    path: 'facturacion-lotes',
+    roles: ['admin', 'manager'],
+    element: <BillingPage />,
+    icon: '🧾',
   },
   {
     id: 'sales-items',

@@ -45,6 +45,9 @@ use Pizzalog\Controllers\ToolsWorkspaceController;
 use Pizzalog\Controllers\ToolsAdminController;
 use Pizzalog\Controllers\ToolsImportController;
 use Pizzalog\Core\ToolsAuth;
+use Pizzalog\Billing\BillingAuth;
+use Pizzalog\Billing\BillingAuthController;
+use Pizzalog\Billing\BillingBatchController;
 
 require dirname(__DIR__) . '/bootstrap.php';
 
@@ -53,6 +56,8 @@ $auth   = Auth::authenticate();
 $manage = Auth::requireRole(['admin', 'manager']);  // crear/editar/borrar catálogo o empleado con permisos
 $admin  = Auth::requireRole(['admin']);             // gestión de usuarios
 $toolsAuth = ToolsAuth::authenticate();
+$billingSession = BillingAuth::requireSession();
+$billingCsrf    = BillingAuth::requireCsrf();
 
 // --- Salud ------------------------------------------------------------
 $router->get('/', fn() => \Pizzalog\Core\Response::ok(['service' => 'pizzalog-api', 'status' => 'up']));
@@ -61,6 +66,18 @@ $router->get('/', fn() => \Pizzalog\Core\Response::ok(['service' => 'pizzalog-ap
 $router->post('/auth/login', [AuthController::class, 'login']);
 $router->get('/auth/me', [AuthController::class, 'me'], [$auth]);
 $router->post('/auth/change-password', [AuthController::class, 'changePassword'], [$auth]);
+
+// --- Facturación en Lotes ARCA (CSV Mercado Pago -> WSAA/WSFEv1) ------
+// Todas las rutas exigen cookie HttpOnly + rol autorizado; mutaciones exigen CSRF.
+$router->post('/api/billing/auth/login', [BillingAuthController::class, 'login']);
+$router->get('/api/billing/auth/me', [BillingAuthController::class, 'me'], [$billingSession]);
+$router->post('/api/billing/auth/logout', [BillingAuthController::class, 'logout'], [$billingSession, $billingCsrf]);
+$router->get('/api/billing/config', [BillingBatchController::class, 'config'], [$billingSession]);
+$router->post('/api/billing/preview', [BillingBatchController::class, 'preview'], [$billingSession, $billingCsrf]);
+$router->post('/api/billing/emit', [BillingBatchController::class, 'emit'], [$billingSession, $billingCsrf]);
+$router->get('/api/billing/batches', [BillingBatchController::class, 'index'], [$billingSession]);
+$router->get('/api/billing/batches/{id}', [BillingBatchController::class, 'show'], [$billingSession]);
+$router->get('/api/billing/batches/{id}/export', [BillingBatchController::class, 'export'], [$billingSession]);
 
 // --- Pizzalog Tools (cuentas comerciales independientes de App) -------
 $router->post('/tools/auth/login', [ToolsAuthController::class, 'login']);
