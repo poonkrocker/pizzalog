@@ -28,11 +28,27 @@ const METHODS: Array<{ value: string; label: string; icon: string }> = [
   { value: 'other', label: 'Otro', icon: '🧾' },
 ];
 
+function normalizeInitialMethod(raw?: string | null): string {
+  if (!raw) return 'cash';
+  const k = raw
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (k === 'cash' || k.includes('efectivo')) return 'cash';
+  if (k === 'transfer' || k.includes('transfer') || k.includes('cbu') || k.includes('alias')) return 'transfer';
+  if (k === 'mp' || k.includes('mercado') || k.includes('qr')) return 'mp';
+  if (k === 'card' || k.includes('tarjeta') || k.includes('debito') || k.includes('credito')) return 'card';
+  if (k === 'other' || k === 'otro') return 'other';
+  return 'cash';
+}
+
 interface Props {
   title?: string;
   baseTotal: number;
   subtotal?: number;
   discount?: number;
+  defaultPaymentMethod?: string | null;
   isCashOpen?: boolean;
   online?: boolean;
   saving?: boolean;
@@ -50,6 +66,7 @@ export function PaymentSheet({
   baseTotal,
   subtotal,
   discount = 0,
+  defaultPaymentMethod,
   isCashOpen = true,
   online = true,
   saving = false,
@@ -64,7 +81,9 @@ export function PaymentSheet({
 
   const canSplitByItems = Boolean(items && items.length > 0);
   const [payMode, setPayMode] = useState<'single' | 'split_amount' | 'split_items'>('single');
-  const [selectedMethod, setSelectedMethod] = useState<string>('cash');
+  const [selectedMethod, setSelectedMethod] = useState<string>(() =>
+    normalizeInitialMethod(defaultPaymentMethod),
+  );
   const [cashInput, setCashInput] = useState<string>('');
   const [applySurcharge, setApplySurcharge] = useState<boolean>(posConfig.apply_card_surcharge);
   const [paymentRows, setPaymentRows] = useState<SplitPaymentRow[]>([]);
@@ -79,6 +98,12 @@ export function PaymentSheet({
   useEffect(() => {
     setApplySurcharge(posConfig.apply_card_surcharge);
   }, [posConfig.apply_card_surcharge]);
+
+  useEffect(() => {
+    if (defaultPaymentMethod) {
+      setSelectedMethod(normalizeInitialMethod(defaultPaymentMethod));
+    }
+  }, [defaultPaymentMethod]);
 
   const cardSurchargePct = Number(business?.card_surcharge_pct ?? 0);
   const surchargeInfo = useMemo(() => {

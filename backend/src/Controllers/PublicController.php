@@ -435,7 +435,18 @@ class PublicController
         }
         $notes = $noteParts !== [] ? implode(' | ', $noteParts) : 'Pedido desde Carta Web';
 
-        $rawPay = $req->input('payment_method') ?? $req->input('pago');
+        $rawPay = $req->input('payment_method')
+            ?? $req->input('pago')
+            ?? $req->input('forma_pago')
+            ?? $req->input('metodo_pago')
+            ?? $req->input('medio_pago')
+            ?? $req->input('payment')
+            ?? $req->input('pay_method');
+        if (($rawPay === null || trim((string) $rawPay) === '') && $rawNotes !== '') {
+            if (preg_match('/(?:forma de pago|m[eé]todo de pago|medio de pago|pago)\s*[:\-]\s*([^\|\n,;]+)/iu', $rawNotes, $pm)) {
+                $rawPay = trim($pm[1]);
+            }
+        }
         $paymentMethod = ($rawPay === null || trim((string) $rawPay) === '')
             ? null
             : SaleController::normalizePaymentMethod((string) $rawPay);

@@ -887,14 +887,41 @@ class SaleController
 
     public static function normalizePaymentMethod(?string $method): string
     {
-        return match (strtolower(trim((string) $method))) {
-            'efectivo', 'cash'                  => 'cash',
-            'tarjeta', 'card'                   => 'card',
-            'transferencia', 'transfer'         => 'transfer',
-            'mp', 'mercadopago', 'mercado_pago' => 'mp',
-            'otro', 'other'                     => 'other',
-            default                             => 'other',
-        };
+        $k = mb_strtolower(trim((string) $method));
+        $k = strtr($k, ['á' => 'a', 'é' => 'e', 'í' => 'i', 'ó' => 'o', 'ú' => 'u', 'ü' => 'u']);
+
+        if ($k === '' || $k === '(sin dato)') {
+            return 'other';
+        }
+        if (in_array($k, ['efectivo', 'cash', 'contado'], true) || str_contains($k, 'efectivo') || str_contains($k, 'cash')) {
+            return 'cash';
+        }
+        if (
+            in_array($k, ['transferencia', 'transfer', 'cbu', 'alias'], true)
+            || str_contains($k, 'transfer')
+            || str_contains($k, 'cbu')
+            || str_contains($k, 'alias')
+        ) {
+            return 'transfer';
+        }
+        if (
+            in_array($k, ['mp', 'mercadopago', 'mercado_pago', 'mercado pago', 'qr'], true)
+            || str_contains($k, 'mercado')
+            || str_contains($k, 'qr')
+        ) {
+            return 'mp';
+        }
+        if (
+            in_array($k, ['tarjeta', 'card', 'debito', 'credito', 'posnet', 'visa', 'mastercard'], true)
+            || str_contains($k, 'tarjeta')
+            || str_contains($k, 'debito')
+            || str_contains($k, 'credito')
+            || str_contains($k, 'card')
+            || str_contains($k, 'posnet')
+        ) {
+            return 'card';
+        }
+        return 'other';
     }
 
     private function findCurrentOpenCashSessionId(int $bid): ?int

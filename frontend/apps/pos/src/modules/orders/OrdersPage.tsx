@@ -51,6 +51,29 @@ const CHANNEL_PRINT_LABEL: Record<string, string> = {
   counter: 'MOSTRADOR',
 };
 
+const PAYMENT_METHOD_META: Record<string, { label: string; printLabel: string; icon: string }> = {
+  cash: { label: 'Efectivo', printLabel: 'Efectivo', icon: '💵' },
+  transfer: { label: 'Transferencia', printLabel: 'Transferencia', icon: '🏦' },
+  mp: { label: 'Mercado Pago', printLabel: 'Mercado Pago', icon: '📱' },
+  card: { label: 'Tarjeta', printLabel: 'Tarjeta', icon: '💳' },
+  other: { label: 'Otro medio', printLabel: 'Otro', icon: '🧾' },
+};
+
+function resolveOrderPaymentKey(raw?: string | null): string | null {
+  if (!raw || !raw.trim()) return null;
+  const k = raw
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (k === 'cash' || k.includes('efectivo')) return 'cash';
+  if (k === 'transfer' || k.includes('transfer') || k.includes('cbu') || k.includes('alias')) return 'transfer';
+  if (k === 'mp' || k.includes('mercado') || k.includes('qr')) return 'mp';
+  if (k === 'card' || k.includes('tarjeta') || k.includes('debito') || k.includes('credito')) return 'card';
+  if (k === 'other' || k === 'otro') return 'other';
+  return null;
+}
+
 type FilterTab = 'active' | 'received' | 'preparing' | 'on_the_way' | 'history';
 
 function cleanPhoneForWa(phone?: string | null): string {
@@ -159,10 +182,13 @@ export function OrdersPage() {
       const items = full.items ?? [];
       if (items.length === 0) return;
       const chLabel = CHANNEL_PRINT_LABEL[full.channel] ?? 'PEDIDO';
+      const payKey = resolveOrderPaymentKey(full.payment_method);
+      const payMeta = payKey ? PAYMENT_METHOD_META[payKey] : null;
       const accountInfo = [
         full.customer_name,
         full.address,
         full.customer_phone ? `Tel: ${full.customer_phone}` : null,
+        payMeta ? `Pago: ${payMeta.printLabel}` : null,
         full.notes ? `Nota: ${full.notes}` : null,
       ]
         .filter(Boolean)
@@ -401,8 +427,30 @@ export function OrdersPage() {
                         · {formatTimeAR(o.created_at)} ({mins}′)
                       </span>
                     </div>
-                    <div style={{ fontSize: 15, fontWeight: 700, marginTop: 2 }}>
-                      {o.customer_name || 'Sin nombre'}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
+                      <span style={{ fontSize: 15, fontWeight: 700 }}>
+                        {o.customer_name || 'Sin nombre'}
+                      </span>
+                      {(() => {
+                        const pk = resolveOrderPaymentKey(o.payment_method);
+                        const pm = pk ? PAYMENT_METHOD_META[pk] : null;
+                        if (!pm) return null;
+                        return (
+                          <span
+                            style={{
+                              fontSize: 11,
+                              fontWeight: 700,
+                              padding: '2px 7px',
+                              borderRadius: 999,
+                              background: 'var(--surface-2)',
+                              border: '1px solid var(--line)',
+                              color: 'var(--cream)',
+                            }}
+                          >
+                            {pm.icon} {pm.label}
+                          </span>
+                        );
+                      })()}
                     </div>
                   </div>
                   <span
@@ -628,6 +676,7 @@ export function OrdersPage() {
         <PaymentSheet
           title={`Cobrar Pedido #${payingOrder.order_number ?? payingOrder.id}`}
           baseTotal={payingOrder.total}
+          defaultPaymentMethod={payingOrder.payment_method}
           isCashOpen={isCashOpen}
           online={online}
           saving={completeOrder.isPending}

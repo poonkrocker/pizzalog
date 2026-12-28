@@ -71,6 +71,10 @@ function normPayment(string $p): string {
         'efectivo'      => 'Efectivo',
         'debito'        => 'Débito',
         'credito'       => 'Crédito',
+        'tarjeta'       => 'Tarjeta',
+        'mp'            => 'Mercado Pago',
+        'mercadopago'   => 'Mercado Pago',
+        'mercado pago'  => 'Mercado Pago',
     ];
     if (isset($map[$k])) return $map[$k];
     return $p !== '' ? $p : '(sin dato)';
