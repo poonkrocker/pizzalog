@@ -451,13 +451,11 @@ class PublicController
             ? null
             : SaleController::normalizePaymentMethod((string) $rawPay);
 
-        // Cargar productos del negocio para vincular por nombre si existe coincidencia
-        $prodStmt = $pdo->prepare('SELECT id, name, price FROM products WHERE business_id = ? AND is_active = 1');
+        // Cargar productos activos del negocio para conciliar ítems de carta externa
+        // (ej. "Margherita (+ Anchoas)" → "Pizza Margarita", "Cerveza Fermentum APA" → "Cerveza", "Torta Vasca" → "Tarta Vasca")
+        $prodStmt = $pdo->prepare('SELECT id, name, price, has_variants FROM products WHERE business_id = ? AND is_active = 1');
         $prodStmt->execute([$bid]);
-        $catalogByName = [];
-        foreach ($prodStmt->fetchAll() as $p) {
-            $catalogByName[mb_strtolower(trim((string) $p['name']))] = $p;
-        }
+        $catalogIndex = $this->buildExternalCatalogIndex($prodStmt->fetchAll());
 
         $rawItems = $req->input('items');
         if (is_string($rawItems)) {
@@ -479,8 +477,7 @@ class PublicController
                     $qty = max(0.1, (float) str_replace(',', '.', $m[1]));
                     $name = trim($m[2]);
                 }
-                $key = mb_strtolower($name);
-                $matched = $catalogByName[$key] ?? null;
+                $matched = $this->matchExternalCatalogProduct($name, $catalogIndex);
                 $unitPrice = $matched ? (float) $matched['price'] : 0.0;
                 $lines[] = [
                     'product_id'   => $matched ? (int) $matched['id'] : null,
@@ -498,8 +495,7 @@ class PublicController
             $qty = max(0.1, (float) ($it['quantity'] ?? $it['qty'] ?? $it['cant'] ?? $it['count'] ?? 1));
             $pid = isset($it['product_id']) && (int) $it['product_id'] > 0 ? (int) $it['product_id'] : null;
 
-            $key = mb_strtolower($name);
-            $matched = $catalogByName[$key] ?? null;
+            $matched = $this->matchExternalCatalogProduct($name, $catalogIndex);
             if ($pid === null && $matched) {
                 $pid = (int) $matched['id'];
             }
@@ -975,5 +971,88 @@ class PublicController
         }
 
         return $num;
+    }
+
+    private function normalizeExternalProductName(string $name): string
+    {
+        $s = mb_strtolower(trim($name));
+        $s = strtr($s, [
+            'á' => 'a', 'é' => 'e', 'í' => 'i', 'ó' => 'o', 'ú' => 'u', 'ü' => 'u', 'ñ' => 'n',
+        ]);
+        // Quitar modificadores entre paréntesis o variantes tras guión (ej. "Margherita (+ Anchoas)", "Fugazzeta - Común")
+        $s = preg_replace('/\([^)]*\)/u', ' ', $s) ?? $s;
+        $s = preg_replace('/\s+[-–—]\s+.+$/u', '', $s) ?? $s;
+        $s = preg_replace('/[^a-z0-9\s]+/u', ' ', $s) ?? $s;
+        $s = preg_replace('/\s+/', ' ', $s) ?? $s;
+        $s = trim($s);
+
+        // Alias frecuentes entre carta externa y catálogo de Pizzalog
+        $aliases = [
+            'margherita'        => 'margarita',
+            'torta vasca'       => 'tarta vasca',
+            'pizilante'         => 'pizzilante',
+            'pizza porro e peppe' => 'pizza porro e pepe',
+            'porro e peppe'     => 'pizza porro e pepe',
+        ];
+        if (isset($aliases[$s])) {
+            $s = $aliases[$s];
+        }
+        $s = preg_replace('/^sanguche\b/u', 'sandwich', $s) ?? $s;
+        return trim($s);
+    }
+
+    /**
+     * @param array<int, array<string, mixed>> $products
+     * @return array{exact: array<string, array>, bare: array<string, array>, beer: ?array}
+     */
+    private function buildExternalCatalogIndex(array $products): array
+    {
+        $exact = [];
+        $bare  = [];
+        $beer  = null;
+
+        foreach ($products as $p) {
+            $norm = $this->normalizeExternalProductName((string) $p['name']);
+            if ($norm === '') {
+                continue;
+            }
+            $exact[$norm] = $p;
+            if (str_starts_with($norm, 'pizza ')) {
+                $withoutPrefix = trim(substr($norm, 6));
+                if ($withoutPrefix !== '' && !isset($bare[$withoutPrefix])) {
+                    $bare[$withoutPrefix] = $p;
+                }
+            }
+            if ($norm === 'cerveza' && ((int) ($p['has_variants'] ?? 0) === 1 || $beer === null)) {
+                $beer = $p;
+            }
+        }
+
+        return ['exact' => $exact, 'bare' => $bare, 'beer' => $beer];
+    }
+
+    /**
+     * @param array{exact: array<string, array>, bare: array<string, array>, beer: ?array} $index
+     */
+    private function matchExternalCatalogProduct(string $rawName, array $index): ?array
+    {
+        $norm = $this->normalizeExternalProductName($rawName);
+        if ($norm === '') {
+            return null;
+        }
+        if (isset($index['exact'][$norm])) {
+            return $index['exact'][$norm];
+        }
+        if (isset($index['bare'][$norm])) {
+            return $index['bare'][$norm];
+        }
+        if (isset($index['exact']['pizza ' . $norm])) {
+            return $index['exact']['pizza ' . $norm];
+        }
+        // Cualquier opción de cerveza ("Cerveza Fermentum APA", "Cerveza Sour Frutos rojos") → producto maestro "Cerveza"
+        if ($index['beer'] !== null && (str_starts_with($norm, 'cerveza ') || $norm === 'cerveza')) {
+            return $index['beer'];
+        }
+        return null;
     }
 }

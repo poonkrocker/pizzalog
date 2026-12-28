@@ -89,7 +89,7 @@ class CategoryController
         Response::ok(['category' => $this->findOwned($req, (int) $req->param('id'))]);
     }
 
-    /** POST /categories   Body: { name, sort_order? } */
+    /** POST /categories   Body: { name, sort_order?, find_or_create? } */
     public function store(Request $req): void
     {
         $bid  = (int) $req->auth['business_id'];
@@ -98,8 +98,13 @@ class CategoryController
         if ($name === '') {
             Response::error('El nombre es obligatorio', 422);
         }
-        if ($this->nameExists($bid, $name)) {
-            Response::error('Ya existe una categoría con ese nombre', 422);
+
+        $existingId = \Pizzalog\Services\CategoryMatcher::findBestCategoryId(Database::pdo(), $bid, $name);
+        if ($existingId !== null) {
+            if ((bool) $req->input('find_or_create', false)) {
+                Response::ok(['category' => $this->findOwned($req, $existingId), 'reconciled' => true]);
+            }
+            Response::error('Ya existe una categoría equivalente con ese nombre (ej. singular/plural)', 422);
         }
 
         $targetIds = $req->input('target_category_ids');
@@ -209,19 +214,9 @@ class CategoryController
         return $cat;
     }
 
-    /** Evita nombres duplicados (entre categorías activas del negocio). */
+    /** Evita nombres duplicados o equivalentes (ej. Bebida / Bebidas) entre categorías activas del negocio. */
     private function nameExists(int $bid, string $name, ?int $exceptId = null): bool
     {
-        $sql    = 'SELECT 1 FROM categories WHERE business_id = ? AND name = ? AND is_active = 1';
-        $params = [$bid, $name];
-        if ($exceptId !== null) {
-            $sql     .= ' AND id <> ?';
-            $params[] = $exceptId;
-        }
-        $sql .= ' LIMIT 1';
-
-        $stmt = Database::pdo()->prepare($sql);
-        $stmt->execute($params);
-        return (bool) $stmt->fetch();
+        return \Pizzalog\Services\CategoryMatcher::findBestCategoryId(Database::pdo(), $bid, $name, $exceptId) !== null;
     }
 }

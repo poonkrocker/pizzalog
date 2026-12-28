@@ -164,14 +164,7 @@ class LoyverseProductMatcher
 
     private function findCategoryId(int $businessId, string $category): ?int
     {
-        if (trim($category) === '') return null;
-        $stmt = Database::pdo()->prepare('SELECT id, name FROM categories WHERE business_id = ? AND is_active = 1');
-        $stmt->execute([$businessId]);
-        $target = $this->normalize($category);
-        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
-            if ($this->normalize((string) $row['name']) === $target) return (int) $row['id'];
-        }
-        return null;
+        return CategoryMatcher::findBestCategoryId(Database::pdo(), $businessId, $category);
     }
 
     private function similarity(string $a, string $b): float
