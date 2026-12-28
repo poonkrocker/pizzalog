@@ -1,7 +1,8 @@
 import { Preferences } from '@capacitor/preferences';
-import type { TokenStorage } from '@pizzalog/shared';
+import type { TokenStorage, User } from '@pizzalog/shared';
 
 const KEY = 'pizzalog_token';
+const CACHED_USER_KEY = 'pizzalog_cached_user';
 const LEGACY_CRED_KEY = 'pizzalog_saved_credentials';
 const SAVED_IDENTIFIER_KEY = 'pizzalog_saved_identifier';
 
@@ -17,6 +18,25 @@ export class CapacitorTokenStorage implements TokenStorage {
   async clear(): Promise<void> {
     await Preferences.remove({ key: KEY });
   }
+}
+
+export async function saveCachedUser(user: User): Promise<void> {
+  await Preferences.set({ key: CACHED_USER_KEY, value: JSON.stringify(user) });
+}
+
+export async function getCachedUser(): Promise<User | null> {
+  try {
+    const { value } = await Preferences.get({ key: CACHED_USER_KEY });
+    if (!value) return null;
+    const parsed = JSON.parse(value) as User;
+    return parsed && typeof parsed.id === 'number' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function clearCachedUser(): Promise<void> {
+  await Preferences.remove({ key: CACHED_USER_KEY });
 }
 
 /**

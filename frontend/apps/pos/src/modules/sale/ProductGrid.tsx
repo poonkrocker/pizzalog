@@ -1,29 +1,31 @@
 import { useRef } from 'react';
 import { formatARS, type Product } from '@pizzalog/shared';
+import { isProductUnavailable } from '@/modules/order/catalogUtils';
 import { gridDisplayName, isWeeklyPizza, useSaleOrder } from './productOrder';
 
 interface Props {
   products: Product[];
   onAdd: (product: Product, isLongPress?: boolean) => void;
+  canHaveOptions?: (product: Product) => boolean;
   categoryName?: string;
 }
 
 function ProductGridItem({
   product,
   onAdd,
+  hasOptionsButton,
   categoryName,
 }: {
   product: Product;
   onAdd: (product: Product, isLongPress?: boolean) => void;
+  hasOptionsButton: boolean;
   categoryName?: string;
 }) {
-  const timerRef = useRef<any>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isLongPressRef = useRef(false);
   const isMovedRef = useRef(false);
   const startPosRef = useRef<{ x: number; y: number } | null>(null);
-  const touchStartTimeRef = useRef<number>(0);
   const isTouchRef = useRef(false);
-
   const onScrollCancelRef = useRef<(() => void) | null>(null);
 
   function clearHold() {
@@ -41,11 +43,9 @@ function ProductGridItem({
     isLongPressRef.current = false;
     isMovedRef.current = false;
     startPosRef.current = { x: clientX, y: clientY };
-    touchStartTimeRef.current = Date.now();
 
     clearHold();
 
-    // Si la pantalla se scrollea durante el toque, cancelar inmediatamente cualquier tap o hold
     const onScroll = () => {
       isMovedRef.current = true;
       clearHold();
@@ -57,11 +57,13 @@ function ProductGridItem({
       if (!isMovedRef.current) {
         isLongPressRef.current = true;
         try {
-          if ('vibrate' in navigator) navigator.vibrate(40);
-        } catch {}
+          if ('vibrate' in navigator) navigator.vibrate(35);
+        } catch {
+          /* ignore */
+        }
         onAdd(product, true);
       }
-    }, 500);
+    }, 450);
   }
 
   function handleTouchStart(e: React.TouchEvent) {
@@ -75,8 +77,7 @@ function ProductGridItem({
     if (t && startPosRef.current) {
       const dx = Math.abs(t.clientX - startPosRef.current.x);
       const dy = Math.abs(t.clientY - startPosRef.current.y);
-      // Si el desplazamiento supera los 8px, es scroll y se cancela cualquier tap/hold
-      if (dx > 8 || dy > 8) {
+      if (dx > 10 || dy > 10) {
         isMovedRef.current = true;
         clearHold();
       }
@@ -107,16 +108,10 @@ function ProductGridItem({
       e.preventDefault();
       return;
     }
-
-    // Filtrar micro-toques accidentales durante el scroll
-    const elapsed = Date.now() - touchStartTimeRef.current;
-    if (isTouchRef.current && elapsed < 40) {
-      return;
-    }
-
     onAdd(product, false);
   }
 
+  const unavailable = isProductUnavailable(product);
   const hasBasePrice = Boolean(product.price && Number(product.price) > 0);
   const activeVariants = (product.variants ?? []).filter((v) => v.is_active === 1);
   const positiveVariantPrices = activeVariants
@@ -133,44 +128,110 @@ function ProductGridItem({
         : product.name
     : gridDisplayName(product.name, categoryName);
 
+  const showOptionsBtn = hasOptionsButton && hasBasePrice && product.is_combo !== 1;
+
   return (
-    <button
-      type="button"
-      className={weekly ? 'product-btn product-btn--featured' : 'product-btn'}
-      aria-label={product.name}
-      onTouchStart={handleTouchStart}
-      onTouchMove={handleTouchMove}
-      onTouchEnd={handleTouchEnd}
-      onTouchCancel={clearHold}
-      onMouseDown={handleMouseDown}
-      onMouseUp={handleMouseUp}
-      onMouseLeave={clearHold}
-      onClick={handleClick}
-      style={{ userSelect: 'none', WebkitUserSelect: 'none' }}
-    >
-      {product.has_variants === 1 && hasBasePrice && (
-        <span className="product-btn__more" aria-label="Mantener presionado para ver opciones" title="Mantener presionado para ver opciones">
-          •••
+    <div style={{ position: 'relative', display: 'flex' }}>
+      <button
+        type="button"
+        className={weekly ? 'product-btn product-btn--featured' : 'product-btn'}
+        aria-label={product.name}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={clearHold}
+        onMouseDown={handleMouseDown}
+        onMouseUp={handleMouseUp}
+        onMouseLeave={clearHold}
+        onClick={handleClick}
+        style={{
+          userSelect: 'none',
+          WebkitUserSelect: 'none',
+          width: '100%',
+          opacity: unavailable ? 0.55 : 1,
+        }}
+      >
+        <span className="product-btn__details">
+          {weekly && <span className="product-btn__tag">★ Pizza de la semana</span>}
+          {unavailable && (
+            <span
+              style={{
+                fontSize: '10px',
+                fontWeight: 700,
+                textTransform: 'uppercase',
+                color: '#f0a59b',
+                background: 'rgba(215, 56, 40, 0.2)',
+                padding: '1px 6px',
+                borderRadius: '999px',
+                alignSelf: 'flex-start',
+                marginBottom: '2px',
+              }}
+            >
+              Sin stock / Pausado
+            </span>
+          )}
+          {product.is_combo === 1 && (
+            <span
+              style={{
+                fontSize: '10px',
+                fontWeight: 700,
+                textTransform: 'uppercase',
+                color: 'var(--ocre)',
+                marginBottom: '1px',
+              }}
+            >
+              🎁 Combo
+            </span>
+          )}
+          <span className="product-btn__name">{shownName}</span>
+          <span className="product-btn__price">
+            {hasBasePrice
+              ? formatARS(product.price)
+              : minVariantPrice > 0
+                ? activeVariants.length === 1
+                  ? formatARS(minVariantPrice)
+                  : `Desde ${formatARS(minVariantPrice)}`
+                : formatARS(product.price)}
+          </span>
         </span>
+      </button>
+
+      {showOptionsBtn && (
+        <button
+          type="button"
+          aria-label={`Opciones y extras para ${product.name}`}
+          title="Elegir variante o extras"
+          onClick={(e) => {
+            e.stopPropagation();
+            onAdd(product, true);
+          }}
+          style={{
+            position: 'absolute',
+            top: '6px',
+            right: '6px',
+            width: '28px',
+            height: '28px',
+            borderRadius: '8px',
+            border: '1px solid var(--line)',
+            background: 'var(--surface-2)',
+            color: 'var(--muted)',
+            fontSize: '13px',
+            fontWeight: 700,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            cursor: 'pointer',
+            zIndex: 2,
+          }}
+        >
+          ⚙
+        </button>
       )}
-      <span className="product-btn__details">
-        {weekly && <span className="product-btn__tag">★ Pizza de la semana</span>}
-        <span className="product-btn__name">{shownName}</span>
-        <span className="product-btn__price">
-          {hasBasePrice
-            ? formatARS(product.price)
-            : minVariantPrice > 0
-            ? activeVariants.length === 1
-              ? formatARS(minVariantPrice)
-              : `Desde ${formatARS(minVariantPrice)}`
-            : formatARS(product.price)}
-        </span>
-      </span>
-    </button>
+    </div>
   );
 }
 
-export function ProductGrid({ products, onAdd, categoryName }: Props) {
+export function ProductGrid({ products, onAdd, canHaveOptions, categoryName }: Props) {
   const ordered = useSaleOrder(products);
   if (products.length === 0) {
     return <p className="grid-empty">No hay productos en esta categoría.</p>;
@@ -178,7 +239,13 @@ export function ProductGrid({ products, onAdd, categoryName }: Props) {
   return (
     <div className="product-grid">
       {ordered.map((p) => (
-        <ProductGridItem key={p.id} product={p} onAdd={onAdd} categoryName={categoryName} />
+        <ProductGridItem
+          key={p.id}
+          product={p}
+          onAdd={onAdd}
+          hasOptionsButton={canHaveOptions ? canHaveOptions(p) : p.has_variants === 1}
+          categoryName={categoryName}
+        />
       ))}
     </div>
   );

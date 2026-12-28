@@ -274,6 +274,40 @@ class TableSessionController
     }
 
     /**
+     * PUT /table-sessions/{id} — edita nombre/comensales/nota de una cuenta abierta.
+     */
+    public function update(Request $req): void
+    {
+        $bid     = (int) $req->auth['business_id'];
+        $id      = (int) $req->param('id');
+        $session = $this->repo->getSession($bid, $id);
+
+        if (!$session) {
+            Response::error('Cuenta no encontrada', 404);
+        }
+        if (!$this->repo->isOpen($session)) {
+            Response::error('La cuenta no está abierta', 422);
+        }
+
+        $fields = [];
+        if (array_key_exists('label', $req->body)) {
+            $val = trim((string) ($req->body['label'] ?? ''));
+            $fields['label'] = $val !== '' ? mb_substr($val, 0, 80) : null;
+        }
+        if (array_key_exists('party_size', $req->body)) {
+            $raw = $req->body['party_size'];
+            $fields['party_size'] = ($raw === null || $raw === '') ? null : max(1, (int) $raw);
+        }
+        if (array_key_exists('note', $req->body)) {
+            $val = trim((string) ($req->body['note'] ?? ''));
+            $fields['note'] = $val !== '' ? mb_substr($val, 0, 255) : null;
+        }
+
+        $this->repo->updateSession($bid, $id, $fields);
+        Response::ok(['session' => $this->repo->getSessionDetail($bid, $id)]);
+    }
+
+    /**
      * POST /table-sessions/{id}/close — cobra y cierra la cuenta.
      */
     public function close(Request $req): void
@@ -298,10 +332,11 @@ class TableSessionController
         $cashSessionId = is_numeric($cashSessionId) ? (int) $cashSessionId : null;
         $note          = trim((string) $req->input('note', '')) ?: null;
         $discount      = max(0.0, (float) $req->input('discount', 0.0));
+        $surcharge     = max(0.0, (float) $req->input('surcharge', 0.0));
 
         try {
             $saleIds = (new TableCheckoutService())
-                ->close($bid, (int) $req->auth['user_id'], $id, $paymentMethod, $splits, $cashSessionId, $note, $discount, $payments);
+                ->close($bid, (int) $req->auth['user_id'], $id, $paymentMethod, $splits, $cashSessionId, $note, $discount, $payments, $surcharge);
         } catch (\Throwable $e) {
             Response::error($e->getMessage(), 422);
         }

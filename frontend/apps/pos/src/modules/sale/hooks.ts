@@ -1,7 +1,8 @@
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ApiError,
   type Category,
+  type ComboSelection,
   type Product,
   type ProductVariant,
   type SaleInput,
@@ -20,6 +21,14 @@ export interface CartLine {
   originalPrice?: number;
   discountPct?: number;
   label: string;
+  note?: string;
+  comboSelections?: ComboSelection[];
+}
+
+export interface CheckoutResult {
+  outcome: 'online' | 'queued';
+  saleId?: number;
+  saleNumber?: number;
 }
 
 // Trae el catálogo: con red lo baja del backend y lo cachea; sin red (o si la
@@ -29,6 +38,9 @@ export function useCatalog() {
   const online = useOnline();
   return useQuery({
     queryKey: ['catalog', online],
+    staleTime: 5 * 60 * 1000,
+    gcTime: 30 * 60 * 1000,
+    refetchOnWindowFocus: false,
     queryFn: async (): Promise<{ products: Product[]; categories: Category[] }> => {
       if (online) {
         try {
@@ -50,22 +62,25 @@ export function useCatalog() {
 export function useCheckout() {
   const api = useApi();
   const online = useOnline();
+  const qc = useQueryClient();
   const { enqueueSale } = useSync();
 
-  return async function checkout(input: SaleInput): Promise<'online' | 'queued'> {
+  return async function checkout(input: SaleInput): Promise<CheckoutResult> {
     if (online) {
       try {
-        await api.sales.create(input);
-        return 'online';
+        const res = await api.sales.create(input);
+        void qc.invalidateQueries({ queryKey: ['cash'] });
+        void qc.invalidateQueries({ queryKey: ['kitchen'] });
+        return { outcome: 'online', saleId: res.sale?.id, saleNumber: res.sale?.sale_number };
       } catch (err) {
         if (err instanceof ApiError && err.isOffline) {
           await enqueueSale(input);
-          return 'queued';
+          return { outcome: 'queued' };
         }
         throw err;
       }
     }
     await enqueueSale(input);
-    return 'queued';
+    return { outcome: 'queued' };
   };
 }

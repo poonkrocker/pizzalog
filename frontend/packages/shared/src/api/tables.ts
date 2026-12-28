@@ -61,6 +61,10 @@ export function tablesApi(client: ApiClient) {
         table_ids: tableIds,
         ...extra,
       }),
+    updateSession: (
+      sessionId: number,
+      body: { label?: string | null; party_size?: number | null; note?: string | null },
+    ) => client.put<{ session: TableSession }>(`/table-sessions/${sessionId}`, body),
     addRound: (sessionId: number, items: RoundItemInput[], note?: string) =>
       client.post<{ round: Round }>(`/table-sessions/${sessionId}/rounds`, { items, note }),
     requestBill: (sessionId: number) =>
@@ -88,6 +92,7 @@ export function tablesApi(client: ApiClient) {
         cash_session_id?: number | null;
         note?: string;
         discount?: number;
+        surcharge?: number;
       },
     ) => client.post<{ sale_ids: number[] }>(`/table-sessions/${sessionId}/close`, body),
     cancel: (sessionId: number) =>

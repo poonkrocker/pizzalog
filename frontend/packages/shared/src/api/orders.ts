@@ -24,14 +24,18 @@ export function ordersApi(client: ApiClient) {
       return client.get<{ orders: Order[] }>(`/orders${q}`);
     },
     get: (id: number) => client.get<{ order: Order }>(`/orders/${id}`),
-    create: (data: Partial<Order> & { items: Array<{ product_id: number; quantity: number; unit_price?: number; notes?: string }> }) =>
-      client.post<{ order: Order }>('/orders', data),
+    create: (
+      data: Omit<Partial<Order>, 'items'> & {
+        items: Array<{ product_id: number; quantity: number; unit_price?: number; notes?: string }>;
+        send_to_kitchen?: boolean;
+      },
+    ) => client.post<{ order: Order }>('/orders', data),
     updateStatus: (id: number, status: OrderStatus) =>
       client.put<{ order: Order }>(`/orders/${id}/status`, { status }),
     assignDriver: (id: number, delivery_driver_id: number | null) =>
       client.put<{ order: Order }>(`/orders/${id}/assign-driver`, { delivery_driver_id }),
     complete: (id: number, payment_method?: string) =>
-      client.post<{ order: Order; sale?: Sale }>(`/orders/${id}/complete`, { payment_method }),
+      client.post<{ order: Order; sale?: Sale; sale_id?: number }>(`/orders/${id}/complete`, { payment_method }),
     cancel: (id: number) =>
       client.post<{ order: Order }>(`/orders/${id}/cancel`),
   };

@@ -18,6 +18,7 @@ import { analyticsApi } from './analytics';
 import { driversApi } from './drivers';
 import { productionApi } from './production';
 import { reportsApi } from './reports';
+import { fiscalApi } from './fiscal';
 
 // Crea la fachada de la API. Cada dominio es un módulo independiente: sumar
 // uno nuevo (cash, inventory, fiscal...) es agregar su archivo y una línea
@@ -45,6 +46,7 @@ export function createApi(config: ApiClientConfig) {
     analytics: analyticsApi(client),
     drivers: driversApi(client),
     production: productionApi(client),
+    fiscal: fiscalApi(client),
   };
 }
 
@@ -82,3 +84,4 @@ export type { MovementInput, PriceListAlias, PriceListApplyItem, PriceListApplyR
 export type { OptionInput, VariantUpdateInput } from './variants';
 export type { BusinessUpdateInput, BusinessHoursResponse } from './business';
 export type { ComboGroupInput } from './combos';
+export type { FiscalIssuerPublic, FiscalInvoice } from './fiscal';

@@ -19,6 +19,10 @@ class KitchenRepository
      */
     public function listActiveRounds(int $bid, array $statuses): array
     {
+        $servedOnly = $statuses === ['served'];
+        $extraWhere = $servedOnly ? ' AND r.created_at >= DATE_SUB(NOW(), INTERVAL 4 HOUR)' : '';
+        $orderLimit = $servedOnly ? 'ORDER BY r.created_at DESC LIMIT 20' : 'ORDER BY r.created_at ASC';
+
         $in   = implode(',', array_fill(0, count($statuses), '?'));
         $stmt = Database::pdo()->prepare(
             "SELECT r.id, r.session_id, r.number, r.status, r.note, r.printed_at, r.created_at,
@@ -32,7 +36,8 @@ class KitchenRepository
               WHERE r.business_id = ?
                 AND (s.id IS NULL OR s.status != 'cancelled')
                 AND r.status IN ($in)
-              ORDER BY r.created_at"
+                $extraWhere
+              $orderLimit"
         );
         $stmt->execute([$bid, ...$statuses]);
         $rounds = $stmt->fetchAll();

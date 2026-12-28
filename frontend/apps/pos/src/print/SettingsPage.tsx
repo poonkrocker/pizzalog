@@ -2,16 +2,21 @@ import { useEffect, useState } from 'react';
 import { Esc } from './escpos';
 import { accountTicket } from './tickets';
 import {
-  dispatchComandas,
   getPrinterSettings,
-  isNative,
   listDevices,
+  openCashDrawer,
   savePrinterSettings,
   tryPrint,
   type BtDevice,
   type ConfiguredPrinter,
   type PrinterSettings,
 } from './printer';
+import type { PosDefaultChannelMode, PosHomeRoute, PosOrderChannel, PosPaymentFlow } from '@pizzalog/shared';
+import { useAuth } from '@/lib/auth';
+import { useBusiness } from '@/lib/business';
+import { usePosConfig } from '@/lib/posConfig';
+import { canAccessSettings, canEditApiUrl } from '@/lib/permissions';
+import { ConfirmModal } from '@/ui/Feedback';
 import { useCatalog } from '@/modules/sale/hooks';
 import { ThemeToggle } from '@/app/ThemeToggle';
 import {
@@ -22,14 +27,21 @@ import {
 } from '@/lib/config';
 
 export function SettingsPage() {
+  const { user } = useAuth();
+  const { business, businessName } = useBusiness();
+  const { config: posConfig, deviceState, updateDeviceState } = usePosConfig();
   const catalog = useCatalog();
   const categories = catalog.data?.categories ?? [];
 
   const [settings, setSettings] = useState<PrinterSettings | null>(null);
-  const [cachedBiz, setCachedBiz] = useState<any>(null);
   const [devices, setDevices] = useState<BtDevice[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  const [confirmClearPrinters, setConfirmClearPrinters] = useState(false);
+  const [tcpFormOpen, setTcpFormOpen] = useState(false);
+  const [tcpHost, setTcpHost] = useState('');
+  const [tcpPort, setTcpPort] = useState('9100');
+  const [tcpAlias, setTcpAlias] = useState('Cocina / Red');
 
   // Modal para configurar / agregar comandera
   const [editingPrinter, setEditingPrinter] = useState<ConfiguredPrinter | null>(null);
@@ -38,14 +50,17 @@ export function SettingsPage() {
   const [apiTesting, setApiTesting] = useState(false);
   const [apiMsg, setApiMsg] = useState<{ text: string; ok: boolean } | null>(null);
 
+  const allowSettings = canAccessSettings(user?.role);
+  const allowApiUrl = canEditApiUrl(user?.role);
+
   useEffect(() => {
     void getPrinterSettings().then(setSettings);
     void getStoredApiUrl().then(setApiUrl);
-    try {
-      const raw = localStorage.getItem('pizzalog_cached_business');
-      if (raw) setCachedBiz(JSON.parse(raw));
-    } catch {}
   }, []);
+
+  if (!allowSettings) {
+    return <div className="boot">Tu rol no tiene acceso a Ajustes del terminal.</div>;
+  }
 
   async function update(patch: Partial<PrinterSettings>) {
     if (!settings) return;
@@ -109,25 +124,26 @@ export function SettingsPage() {
     }
   }
 
-    async function testAccountPrint() {
+  async function testAccountPrint() {
     if (!settings) return;
     setBusy(true);
     setMsg(null);
-    const rc = settings.receiptConfig;
+    const rc: import('./tickets').ReceiptConfigInput | undefined =
+      settings.receiptConfig ?? business?.receipt_config ?? undefined;
     const ticket = accountTicket({
-      businessName: cachedBiz?.name || settings.fiscalData?.fantasyName || 'Arrabbiata Pizza',
+      businessName: settings.fiscalData?.fantasyName || businessName,
       place: 'Mesa 4',
       account: 'Prueba',
       lines: [
         { qty: 2, label: 'Pizza Muzzarella', unitPrice: 12000, note: 'Sin oregano' },
-        { qty: 1, label: 'Bebida Coca Cola', unitPrice: 3500 },
+        { qty: 1, label: 'Bebida Gaseosa', unitPrice: 3500 },
       ],
       subtotal: 27500,
       total: 27500,
       width: settings.width,
       fiscalData: settings.fiscalData,
       receiptConfig: rc,
-      customer: (rc?.showCustomerInfo ?? rc?.show_customer_info) ? { name: 'Juan Perez', phone: '351-1234567' } : undefined,
+      customer: (rc?.showCustomerInfo ?? rc?.show_customer_info) ? { name: 'Cliente de Prueba', phone: '351-0000000' } : undefined,
     });
     const err = await tryPrint(ticket, settings.address || undefined);
     setMsg(err ?? '✓ Ticket de pre-cuenta de prueba enviado a la comandera.');
@@ -245,9 +261,8 @@ export function SettingsPage() {
     await savePrinterSettings(next);
   }
 
-  async function clearAllPrinters() {
+  async function executeClearAllPrinters() {
     if (!settings) return;
-    if (!window.confirm('¿Desvincular todas las comanderas guardadas?')) return;
     const next: PrinterSettings = {
       ...settings,
       address: null,
@@ -256,6 +271,7 @@ export function SettingsPage() {
     };
     setSettings(next);
     await savePrinterSettings(next);
+    setConfirmClearPrinters(false);
     setMsg('Todas las comanderas fueron desvinculadas.');
   }
 
@@ -264,6 +280,180 @@ export function SettingsPage() {
   return (
     <div className="settings">
       <h1 className="page-title">Ajustes y Comanderas</h1>
+
+      {/* SECCIÓN: OPERACIÓN DEL TPV (CANAL POR DEFECTO Y TERMINAL) */}
+      <section className="settings__block">
+        <h2 className="settings__subtitle">⚙️ Operación del TPV (Canal por defecto)</h2>
+        <p className="muted-text" style={{ fontSize: 13, marginTop: 4 }}>
+          Elegí cómo entran por defecto los pedidos en este dispositivo (Salón, Take Away o Delivery).
+        </p>
+
+        <label className="settings__toggle" style={{ marginTop: 10 }}>
+          <input
+            type="checkbox"
+            checked={!deviceState.useDeviceOverride}
+            onChange={(e) => {
+              const inherit = e.target.checked;
+              void updateDeviceState({
+                useDeviceOverride: !inherit,
+                override: inherit ? {} : { ...posConfig },
+              });
+            }}
+          />
+          <span>Usar configuración general del local (Panel)</span>
+        </label>
+
+        {!deviceState.useDeviceOverride ? (
+          <div
+            style={{
+              marginTop: 10,
+              padding: '10px 12px',
+              borderRadius: 10,
+              background: 'var(--surface-2)',
+              border: '1px solid var(--line)',
+              fontSize: 13,
+              color: 'var(--muted)',
+            }}
+          >
+            <div>
+              Canal por defecto:{' '}
+              <strong style={{ color: 'var(--text)' }}>
+                {posConfig.default_channel === 'salon'
+                  ? '🍽️ Salón'
+                  : posConfig.default_channel === 'takeaway'
+                    ? '🛍️ Take Away'
+                    : posConfig.default_channel === 'delivery'
+                      ? '🛵 Delivery'
+                      : posConfig.default_channel === 'remember_last'
+                        ? '↻ Recordar último'
+                        : '❓ Preguntar siempre'}
+              </strong>
+            </div>
+            <div style={{ marginTop: 4 }}>
+              Canales activos:{' '}
+              <strong style={{ color: 'var(--text)' }}>
+                {posConfig.enabled_channels
+                  .map((c) => (c === 'salon' ? 'Salón' : c === 'takeaway' ? 'Take Away' : 'Delivery'))
+                  .join(' · ')}
+              </strong>
+            </div>
+            <div style={{ marginTop: 4 }}>
+              Cobro por defecto (Llevar/Delivery):{' '}
+              <strong style={{ color: 'var(--text)' }}>
+                {posConfig.default_payment_flow === 'pay_now'
+                  ? 'Cobrar al tomar'
+                  : 'Marchar y cobrar al entregar'}
+              </strong>
+            </div>
+          </div>
+        ) : (
+          <div style={{ display: 'grid', gap: 12, marginTop: 12 }}>
+            <label className="t-field">
+              <span>Canal por defecto al tomar pedido</span>
+              <select
+                className="t-input"
+                value={posConfig.default_channel}
+                onChange={(e) =>
+                  void updateDeviceState({
+                    useDeviceOverride: true,
+                    override: {
+                      ...deviceState.override,
+                      default_channel: e.target.value as PosDefaultChannelMode,
+                    },
+                  })
+                }
+              >
+                <option value="salon">🍽️ Salón / Mesas</option>
+                <option value="takeaway">🛍️ Take Away (Para llevar)</option>
+                <option value="delivery">🛵 Delivery</option>
+                <option value="remember_last">↻ Recordar último canal usado</option>
+                <option value="ask_first">❓ Preguntar al iniciar cada pedido</option>
+              </select>
+            </label>
+
+            <div>
+              <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 6, color: 'var(--text)' }}>
+                Canales visibles en este dispositivo
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                {(
+                  [
+                    { id: 'salon', label: '🍽️ Salón' },
+                    { id: 'takeaway', label: '🛍️ Take Away' },
+                    { id: 'delivery', label: '🛵 Delivery' },
+                  ] as Array<{ id: PosOrderChannel; label: string }>
+                ).map((ch) => {
+                  const active = posConfig.enabled_channels.includes(ch.id);
+                  return (
+                    <button
+                      key={ch.id}
+                      type="button"
+                      className={`t-btn${active ? ' t-btn--primary' : ''}`}
+                      style={{ minHeight: 36, padding: '0 12px', fontSize: 13 }}
+                      onClick={() => {
+                        const current = posConfig.enabled_channels;
+                        if (active && current.length === 1) return;
+                        const next = active
+                          ? current.filter((x) => x !== ch.id)
+                          : [...current, ch.id];
+                        void updateDeviceState({
+                          useDeviceOverride: true,
+                          override: { ...deviceState.override, enabled_channels: next },
+                        });
+                      }}
+                    >
+                      {active ? '✓ ' : ''}
+                      {ch.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <label className="t-field">
+              <span>Flujo de pago por defecto (Take Away / Delivery)</span>
+              <select
+                className="t-input"
+                value={posConfig.default_payment_flow}
+                onChange={(e) =>
+                  void updateDeviceState({
+                    useDeviceOverride: true,
+                    override: {
+                      ...deviceState.override,
+                      default_payment_flow: e.target.value as PosPaymentFlow,
+                    },
+                  })
+                }
+              >
+                <option value="pay_now">💵 Cobrar al tomar y marchar a cocina</option>
+                <option value="defer_to_account">🔥 Marchar a cocina y cobrar al entregar</option>
+              </select>
+            </label>
+
+            <label className="t-field">
+              <span>Pantalla inicial al abrir el TPV</span>
+              <select
+                className="t-input"
+                value={posConfig.default_home_route}
+                onChange={(e) =>
+                  void updateDeviceState({
+                    useDeviceOverride: true,
+                    override: {
+                      ...deviceState.override,
+                      default_home_route: e.target.value as PosHomeRoute,
+                    },
+                  })
+                }
+              >
+                <option value="/">Inicio (Resumen)</option>
+                <option value="/venta">Tomar Pedido</option>
+                <option value="/salon">Cuentas y Mesas (Salón)</option>
+                <option value="/cocina">Cocina (KDS)</option>
+              </select>
+            </label>
+          </div>
+        )}
+      </section>
 
       {/* SECCIÓN: APARIENCIA Y TEMA */}
       <section className="settings__block">
@@ -289,16 +479,23 @@ export function SettingsPage() {
               </p>
             )}
           </div>
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             {(settings.printers ?? []).length > 0 && (
               <button
                 className="t-btn"
                 style={{ fontSize: 12, minHeight: 34, padding: '0 10px', color: '#f0a59b', borderColor: 'rgba(215, 56, 40, 0.4)' }}
-                onClick={() => void clearAllPrinters()}
+                onClick={() => setConfirmClearPrinters(true)}
               >
                 🗑️ Desvincular todas
               </button>
             )}
+            <button
+              className="t-btn"
+              style={{ fontSize: 12, minHeight: 34, padding: '0 10px' }}
+              onClick={() => setTcpFormOpen((v) => !v)}
+            >
+              🌐 + Red TCP/IP (9100)
+            </button>
             <button
               className="t-btn t-btn--primary"
               style={{ fontSize: 13, minHeight: 34, padding: '0 12px' }}
@@ -308,6 +505,118 @@ export function SettingsPage() {
               {busy ? 'Buscando…' : '+ Buscar Bluetooth'}
             </button>
           </div>
+        </div>
+
+        {/* Formulario rápido para agregar impresora Ethernet / Wi-Fi (TCP 9100) */}
+        {tcpFormOpen && (
+          <div
+            style={{
+              marginTop: 12,
+              padding: 12,
+              borderRadius: 12,
+              background: 'var(--surface-2)',
+              border: '1px solid var(--ocre)',
+              display: 'grid',
+              gap: 8,
+            }}
+          >
+            <strong style={{ fontSize: 13, color: 'var(--ocre)' }}>
+              🌐 Nueva impresora térmica de Red (Ethernet / Wi-Fi)
+            </strong>
+            <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 0.7fr 1fr', gap: 8 }}>
+              <input
+                type="text"
+                className="t-input"
+                placeholder="IP ej: 192.168.1.50"
+                value={tcpHost}
+                onChange={(e) => setTcpHost(e.target.value)}
+              />
+              <input
+                type="number"
+                className="t-input"
+                placeholder="9100"
+                value={tcpPort}
+                onChange={(e) => setTcpPort(e.target.value)}
+              />
+              <input
+                type="text"
+                className="t-input"
+                placeholder="Alias (Cocina / Caja)"
+                value={tcpAlias}
+                onChange={(e) => setTcpAlias(e.target.value)}
+              />
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                type="button"
+                className="t-btn t-btn--primary"
+                disabled={!tcpHost.trim()}
+                onClick={() => {
+                  const host = tcpHost.trim();
+                  const port = Math.min(65535, Math.max(1, Number(tcpPort) || 9100));
+                  const addr = `tcp://${host}:${port}`;
+                  setEditingPrinter({
+                    id: addr,
+                    address: addr,
+                    transport: 'tcp',
+                    name: `Red ${host}:${port}`,
+                    alias: tcpAlias.trim() || 'Impresora Red',
+                    width: 48,
+                    categoryIds: [],
+                    isDefault: (settings.printers ?? []).length === 0,
+                  });
+                  setTcpFormOpen(false);
+                  setTcpHost('');
+                }}
+              >
+                Configurar impresora de red
+              </button>
+              <button
+                type="button"
+                className="t-btn"
+                onClick={() => setTcpFormOpen(false)}
+              >
+                Cancelar
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Cajón de dinero RJ11 (ESC p) */}
+        <div
+          style={{
+            marginTop: 12,
+            padding: '10px 12px',
+            borderRadius: 10,
+            background: 'var(--surface-2)',
+            border: '1px solid var(--line)',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 10,
+            flexWrap: 'wrap',
+          }}
+        >
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 13 }}>
+            <input
+              type="checkbox"
+              checked={Boolean(settings.openDrawerOnCash)}
+              onChange={(e) => void update({ openDrawerOnCash: e.target.checked })}
+              style={{ width: 18, height: 18 }}
+            />
+            <span>🔓 Abrir cajón de dinero automáticamente al cobrar en efectivo</span>
+          </label>
+          <button
+            type="button"
+            className="t-btn"
+            style={{ minHeight: 32, padding: '4px 10px', fontSize: 12 }}
+            onClick={async () => {
+              const err = await openCashDrawer();
+              setMsg(err ? `⚠️ ${err}` : '✓ Pulso de apertura enviado al cajón.');
+            }}
+          >
+            🔓 Probar cajón
+          </button>
         </div>
 
         {/* Mensaje de estado de comanderas */}
@@ -681,15 +990,15 @@ export function SettingsPage() {
                   borderRadius: 4,
                 }}
               >
-                {cachedBiz?.logo_url ? (
+                {business?.logo_url ? (
                   <img
-                    src={cachedBiz.logo_url}
+                    src={business.logo_url}
                     alt=""
                     style={{ maxHeight: 50, maxWidth: 90, objectFit: 'contain' }}
                   />
                 ) : (
                   <strong style={{ fontSize: 13, color: 'var(--text)' }}>
-                    {cachedBiz?.name || settings.fiscalData?.fantasyName || 'PIZZALOG'}
+                    {settings.fiscalData?.fantasyName || businessName}
                   </strong>
                 )}
               </div>
@@ -721,15 +1030,15 @@ export function SettingsPage() {
                   filter: 'grayscale(100%) contrast(250%)',
                 }}
               >
-                {settings.receiptConfig?.showLogo !== false && cachedBiz?.logo_url ? (
+                {settings.receiptConfig?.showLogo !== false && business?.logo_url ? (
                   <img
-                    src={cachedBiz.logo_url}
+                    src={business.logo_url}
                     alt=""
                     style={{ maxHeight: 50, maxWidth: 90, objectFit: 'contain' }}
                   />
                 ) : (
                   <strong style={{ fontSize: 12, color: '#000', letterSpacing: 1 }}>
-                    {(cachedBiz?.name || settings.fiscalData?.fantasyName || 'PIZZALOG').toUpperCase()}
+                    {(settings.fiscalData?.fantasyName || businessName).toUpperCase()}
                   </strong>
                 )}
               </div>
@@ -797,7 +1106,7 @@ export function SettingsPage() {
             rows={2}
             maxLength={500}
             value={settings.receiptConfig?.footerText ?? settings.fiscalData?.footerNote ?? ''}
-            placeholder="ej: ¡Muchas gracias por su visita! Seguinos en @arrabbiata.pizza"
+            placeholder="ej: ¡Muchas gracias por su visita! Seguinos en redes"
             onChange={(e) =>
               void update({
                 receiptConfig: {
@@ -889,7 +1198,7 @@ export function SettingsPage() {
                 <input
                   type="text"
                   value={settings.fiscalData?.fantasyName ?? ''}
-                  placeholder="Arrabbiata Pizza"
+                  placeholder={businessName}
                   onChange={(e) =>
                     void update({
                       fiscalData: { ...settings.fiscalData, fantasyName: e.target.value },
@@ -941,7 +1250,7 @@ export function SettingsPage() {
                 <input
                   type="text"
                   value={settings.fiscalData?.address ?? ''}
-                  placeholder="27 de Abril 798, Córdoba"
+                  placeholder={business?.address || 'Dirección del local'}
                   onChange={(e) =>
                     void update({
                       fiscalData: { ...settings.fiscalData, address: e.target.value },
@@ -1008,56 +1317,69 @@ export function SettingsPage() {
         </label>
       </section>
 
-      {/* SERVIDOR API */}
-      <section
-        className="settings__block"
-        style={{ marginTop: 32, borderTop: '1px solid var(--line)', paddingTop: 20 }}
-      >
-        <h2 className="settings__subtitle">Servidor API</h2>
-        <p className="muted-text">
-          Configuración del endpoint backend (por defecto: <code>{DEFAULT_API_URL}</code>).
-        </p>
-        <label className="t-field" style={{ marginTop: 10 }}>
-          <span>URL del servidor:</span>
-          <input
-            type="url"
-            value={apiUrl}
-            placeholder="https://api.pizzalog.net"
-            onChange={(e) => setApiUrl(e.target.value)}
-          />
-        </label>
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 8 }}>
-          <button
-            className="t-btn t-btn--primary"
-            disabled={apiTesting || !apiUrl.trim()}
-            onClick={() => void saveUrl()}
-          >
-            Guardar URL
-          </button>
+      {/* SERVIDOR API (solo admin / encargado) */}
+      {allowApiUrl && (
+        <section
+          className="settings__block"
+          style={{ marginTop: 32, borderTop: '1px solid var(--line)', paddingTop: 20 }}
+        >
+          <h2 className="settings__subtitle">Servidor API</h2>
+          <p className="muted-text">
+            Configuración del endpoint backend (por defecto: <code>{DEFAULT_API_URL}</code>).
+          </p>
+          <label className="t-field" style={{ marginTop: 10 }}>
+            <span>URL del servidor:</span>
+            <input
+              type="url"
+              value={apiUrl}
+              placeholder="https://api.pizzalog.net"
+              onChange={(e) => setApiUrl(e.target.value)}
+            />
+          </label>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 8 }}>
+            <button
+              className="t-btn t-btn--primary"
+              disabled={apiTesting || !apiUrl.trim()}
+              onClick={() => void saveUrl()}
+            >
+              Guardar URL
+            </button>
+            <button
+              className="t-btn"
+              disabled={apiTesting || !apiUrl.trim()}
+              onClick={() => void testConnection()}
+            >
+              {apiTesting ? 'Probando…' : 'Probar conexión'}
+            </button>
+          </div>
           <button
             className="t-btn"
-            disabled={apiTesting || !apiUrl.trim()}
-            onClick={() => void testConnection()}
+            style={{ width: '100%', marginTop: 10, fontSize: 14 }}
+            onClick={() => void restoreDefaultUrl()}
           >
-            {apiTesting ? 'Probando…' : 'Probar conexión'}
+            Restablecer a URL original
           </button>
-        </div>
-        <button
-          className="t-btn"
-          style={{ width: '100%', marginTop: 10, fontSize: 14 }}
-          onClick={() => void restoreDefaultUrl()}
-        >
-          Restablecer a URL original
-        </button>
-        {apiMsg && (
-          <p
-            className="settings__msg"
-            style={{ color: apiMsg.ok ? 'var(--success, #6cc070)' : '#f0a59b' }}
-          >
-            {apiMsg.text}
-          </p>
-        )}
-      </section>
+          {apiMsg && (
+            <p
+              className="settings__msg"
+              style={{ color: apiMsg.ok ? 'var(--success, #6cc070)' : '#f0a59b' }}
+            >
+              {apiMsg.text}
+            </p>
+          )}
+        </section>
+      )}
+
+      {confirmClearPrinters && (
+        <ConfirmModal
+          title="Desvincular comanderas"
+          message="¿Desvincular todas las comanderas Bluetooth guardadas en este dispositivo?"
+          confirmLabel="Sí, desvincular"
+          danger
+          onConfirm={() => void executeClearAllPrinters()}
+          onCancel={() => setConfirmClearPrinters(false)}
+        />
+      )}
 
       {/* MODAL CONFIGURACIÓN DE COMANDERA INDIVIDUAL */}
       {editingPrinter && (

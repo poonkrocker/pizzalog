@@ -3,7 +3,9 @@ import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { NetworkProvider } from '@/lib/network';
 import { AuthProvider } from '@/lib/auth';
+import { BusinessProvider } from '@/lib/business';
 import { SyncProvider } from '@/offline/sync';
+import { ToastProvider } from '@/ui/Feedback';
 import { App } from '@/app/App';
 import './styles.css';
 import './theme-prototype.css';
@@ -22,9 +24,13 @@ createRoot(root).render(
       <ThemeProvider>
         <NetworkProvider>
           <AuthProvider>
-            <SyncProvider>
-              <App />
-            </SyncProvider>
+            <BusinessProvider>
+              <SyncProvider>
+                <ToastProvider>
+                  <App />
+                </ToastProvider>
+              </SyncProvider>
+            </BusinessProvider>
           </AuthProvider>
         </NetworkProvider>
       </ThemeProvider>

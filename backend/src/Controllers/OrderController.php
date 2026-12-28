@@ -18,7 +18,7 @@ use Pizzalog\Services\SaleService;
  */
 class OrderController
 {
-    private const CHANNELS = ['web', 'whatsapp', 'pedidosya', 'rappi', 'phone', 'counter'];
+    private const CHANNELS = ['web', 'whatsapp', 'pedidosya', 'rappi', 'phone', 'counter', 'delivery', 'takeaway'];
     private const PAYMENT_METHODS = ['cash', 'card', 'transfer', 'mp', 'other'];
 
     /** Orden del flujo; sirve para validar que el estado solo avance. */
@@ -207,15 +207,25 @@ class OrderController
             throw $e;
         }
 
-        Response::ok(['order' => $this->withItems($this->findOwned($bid, $orderId))], 201);
+        $created = $this->withItems($this->findOwned($bid, $orderId));
+        if ((bool) $req->input('send_to_kitchen', false)) {
+            Database::pdo()
+                ->prepare('UPDATE orders SET status = "confirmed" WHERE id = ? AND business_id = ?')
+                ->execute([$orderId, $bid]);
+            $created = $this->withItems($this->findOwned($bid, $orderId));
+            $this->dispatchOrderToKitchen($bid, $userId, $created);
+        }
+
+        Response::ok(['order' => $created], 201);
     }
 
     /** PUT /orders/{id}/status   Body: { status }  (avanzar el flujo o cancelar) */
     public function updateStatus(Request $req): void
     {
-        $bid   = (int) $req->auth['business_id'];
-        $id    = (int) $req->param('id');
-        $order = $this->findOwned($bid, $id);
+        $bid    = (int) $req->auth['business_id'];
+        $userId = (int) $req->auth['user_id'];
+        $id     = (int) $req->param('id');
+        $order  = $this->findOwned($bid, $id);
 
         $status = (string) $req->input('status', '');
 
@@ -240,7 +250,12 @@ class OrderController
             ->prepare('UPDATE orders SET status = ? WHERE id = ? AND business_id = ?')
             ->execute([$status, $id, $bid]);
 
-        Response::ok(['order' => $this->withItems($this->findOwned($bid, $id))]);
+        $updated = $this->withItems($this->findOwned($bid, $id));
+        if ($order['status'] === 'received' && in_array($status, ['confirmed', 'preparing'], true)) {
+            $this->dispatchOrderToKitchen($bid, $userId, $updated);
+        }
+
+        Response::ok(['order' => $updated]);
     }
 
     /**
@@ -268,7 +283,7 @@ class OrderController
         // Cargar ítems del pedido + el track_stock actual de cada producto.
         $stmt = Database::pdo()->prepare(
             'SELECT oi.product_id, oi.product_name, oi.unit_price, oi.quantity, oi.line_total,
-                    p.track_stock
+                    oi.notes, p.track_stock
                FROM order_items oi
           LEFT JOIN products p ON p.id = oi.product_id
               WHERE oi.order_id = ?'
@@ -283,6 +298,7 @@ class OrderController
                 'unit_price'   => (float) $r['unit_price'],
                 'quantity'     => (float) $r['quantity'],
                 'line_total'   => (float) $r['line_total'],
+                'note'         => $r['notes'] ?? null,
                 'track_stock'  => (int) ($r['track_stock'] ?? 0) === 1,
             ];
         }
@@ -300,15 +316,12 @@ class OrderController
         }
 
         $pdo = Database::pdo();
-        $cashSessionId = null;
-        if ($paymentMethod === 'cash') {
-            $csStmt = $pdo->prepare(
-                'SELECT id FROM cash_sessions WHERE business_id = ? AND status = "open" ORDER BY opened_at DESC LIMIT 1'
-            );
-            $csStmt->execute([$bid]);
-            $csId = $csStmt->fetchColumn();
-            $cashSessionId = $csId !== false ? (int) $csId : null;
-        }
+        $csStmt = $pdo->prepare(
+            'SELECT id FROM cash_sessions WHERE business_id = ? AND status = "open" ORDER BY opened_at DESC LIMIT 1'
+        );
+        $csStmt->execute([$bid]);
+        $csId = $csStmt->fetchColumn();
+        $cashSessionId = $csId !== false ? (int) $csId : null;
 
         $pdo->beginTransaction();
         try {
@@ -436,5 +449,85 @@ class OrderController
             $map[(int) $row['id']] = $row;
         }
         return $map;
+    }
+
+    /**
+     * Genera una ronda en cocina (KDS) para un pedido web/delivery/whatsapp confirmado.
+     * Es idempotente por etiqueta para evitar comandas duplicadas del mismo pedido.
+     */
+    private function dispatchOrderToKitchen(int $bid, int $userId, array $order): void
+    {
+        $items = $order['items'] ?? [];
+        if (!is_array($items) || $items === []) {
+            return;
+        }
+
+        $pdo = Database::pdo();
+        $kdsStmt = $pdo->prepare('SELECT use_digital_kds FROM businesses WHERE id = ? LIMIT 1');
+        $kdsStmt->execute([$bid]);
+        $kdsVal = $kdsStmt->fetchColumn();
+        if ($kdsVal !== false && (int) $kdsVal === 0) {
+            return;
+        }
+
+        $num = $order['order_number'] ?? $order['id'];
+        $prefix = match ($order['channel'] ?? 'delivery') {
+            'takeaway'  => "🛍️ Llevar #$num",
+            'web'       => "🌐 Web #$num",
+            'whatsapp'  => "💬 WhatsApp #$num",
+            'pedidosya' => "🛵 PedidosYa #$num",
+            'rappi'     => "🛵 Rappi #$num",
+            default     => "🛵 Delivery #$num",
+        };
+        $customerSuffix = !empty($order['customer_name']) ? ' · ' . mb_substr((string) $order['customer_name'], 0, 30) : '';
+        $label = $prefix . $customerSuffix;
+
+        $existsStmt = $pdo->prepare(
+            'SELECT id FROM table_sessions WHERE business_id = ? AND label LIKE ? LIMIT 1'
+        );
+        $existsStmt->execute([$bid, $prefix . '%']);
+        if ($existsStmt->fetchColumn()) {
+            return;
+        }
+
+        try {
+            $noteParts = array_filter([
+                !empty($order['address']) ? 'Dir: ' . $order['address'] : null,
+                !empty($order['notes']) ? (string) $order['notes'] : null,
+            ]);
+            $note = $noteParts !== [] ? mb_substr(implode(' · ', $noteParts), 0, 255) : null;
+
+            $pdo->prepare(
+                'INSERT INTO table_sessions (business_id, status, party_size, label, opened_by, closed_at, note)
+                 VALUES (?, "closed", NULL, ?, ?, NOW(), ?)'
+            )->execute([$bid, $label, $userId, $note]);
+            $sessionId = (int) $pdo->lastInsertId();
+
+            $pdo->prepare(
+                'INSERT INTO table_rounds (business_id, session_id, number, status, note, created_by)
+                 VALUES (?, ?, 1, "pending", ?, ?)'
+            )->execute([$bid, $sessionId, $note, $userId]);
+            $roundId = (int) $pdo->lastInsertId();
+
+            $itemStmt = $pdo->prepare(
+                'INSERT INTO table_round_items
+                    (business_id, session_id, round_id, product_id, variant_id, name, qty, unit_price, note, status)
+                 VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, "ordered")'
+            );
+            foreach ($items as $it) {
+                $itemStmt->execute([
+                    $bid,
+                    $sessionId,
+                    $roundId,
+                    $it['product_id'] ?? null,
+                    $it['product_name'],
+                    max(1, (int) round((float) ($it['quantity'] ?? 1))),
+                    (float) ($it['unit_price'] ?? 0),
+                    !empty($it['notes']) ? (string) $it['notes'] : null,
+                ]);
+            }
+        } catch (\Throwable $e) {
+            error_log('dispatchOrderToKitchen falló: ' . $e->getMessage());
+        }
     }
 }

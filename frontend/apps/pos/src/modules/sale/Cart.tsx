@@ -12,9 +12,11 @@ interface Props {
   onSetLineDiscount: (key: string, discountPct: number, fixedAmount?: number) => void;
   onSetGlobalDiscount: (discount: number) => void;
   onAddExtra?: (key: string) => void;
+  onEditLine?: (key: string) => void;
   onClear: () => void;
   checkoutLabel?: string;
   onCheckout: () => void;
+  showCheckout?: boolean;
   deferLabel?: string;
   onDefer?: () => void;
   primaryAction?: 'checkout' | 'defer';
@@ -30,9 +32,11 @@ export function Cart({
   onSetLineDiscount,
   onSetGlobalDiscount,
   onAddExtra,
+  onEditLine,
   onClear,
   checkoutLabel = 'Cobrar',
   onCheckout,
+  showCheckout = true,
   deferLabel = 'A la cuenta',
   onDefer,
   primaryAction = 'checkout',
@@ -98,9 +102,26 @@ export function Cart({
         ) : (
           lines.map((l) => (
             <div key={l.key} className="cart-line">
-              <div className="cart-line__info">
+              <div
+                className="cart-line__info"
+                onClick={onEditLine ? () => onEditLine(l.key) : undefined}
+                style={onEditLine ? { cursor: 'pointer' } : undefined}
+              >
                 <span className="cart-line__name">{l.label}</span>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                {l.note && (
+                  <span
+                    style={{
+                      display: 'block',
+                      fontSize: '11px',
+                      color: 'var(--ocre)',
+                      marginTop: '1px',
+                      lineHeight: 1.25,
+                    }}
+                  >
+                    📝 {l.note}
+                  </span>
+                )}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                   <span className="cart-line__sub">
                     {l.originalPrice && l.originalPrice !== l.unitPrice ? (
                       <>
@@ -112,46 +133,71 @@ export function Cart({
                     )}{' '}
                     · {formatARS(l.unitPrice * l.quantity)}
                   </span>
-                  <button
-                    type="button"
-                    style={{
-                      background: l.discountPct ? 'rgba(253, 183, 64, 0.16)' : 'transparent',
-                      border: l.discountPct ? '1px solid rgba(253, 183, 64, 0.5)' : 'none',
-                      borderRadius: '4px',
-                      color: l.discountPct ? 'var(--ocre)' : 'var(--muted)',
-                      fontSize: '11px',
-                      fontWeight: l.discountPct ? 700 : 500,
-                      padding: l.discountPct ? '1px 5px' : '1px 4px',
-                      opacity: l.discountPct ? 1 : 0.65,
-                      cursor: 'pointer',
-                    }}
-                    onClick={() => {
-                      setCustomLineAmount('');
-                      setDiscountLine(l);
-                    }}
-                    title="Descuento en este producto"
-                  >
-                    {l.discountPct ? `-${l.discountPct}%` : '%'}
-                  </button>
-                  {onAddExtra && (
+                  {onEditLine ? (
                     <button
                       type="button"
                       style={{
-                        background: 'transparent',
-                        border: 'none',
+                        background: l.note || l.discountPct ? 'rgba(253, 183, 64, 0.16)' : 'transparent',
+                        border: l.note || l.discountPct ? '1px solid rgba(253, 183, 64, 0.45)' : 'none',
                         borderRadius: '4px',
-                        color: 'var(--ocre)',
+                        color: l.note || l.discountPct ? 'var(--ocre)' : 'var(--muted)',
                         fontSize: '11px',
                         fontWeight: 600,
-                        padding: '1px 4px',
-                        opacity: 0.85,
+                        padding: '1px 5px',
                         cursor: 'pointer',
                       }}
-                      onClick={() => onAddExtra(l.key)}
-                      title="Agregar extra a esta pizza"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onEditLine(l.key);
+                      }}
+                      title="Editar nota, extra o descuento"
                     >
-                      +extra
+                      {l.discountPct ? `✎ -${l.discountPct}%` : '✎ nota'}
                     </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        style={{
+                          background: l.discountPct ? 'rgba(253, 183, 64, 0.16)' : 'transparent',
+                          border: l.discountPct ? '1px solid rgba(253, 183, 64, 0.5)' : 'none',
+                          borderRadius: '4px',
+                          color: l.discountPct ? 'var(--ocre)' : 'var(--muted)',
+                          fontSize: '11px',
+                          fontWeight: l.discountPct ? 700 : 500,
+                          padding: l.discountPct ? '1px 5px' : '1px 4px',
+                          opacity: l.discountPct ? 1 : 0.65,
+                          cursor: 'pointer',
+                        }}
+                        onClick={() => {
+                          setCustomLineAmount('');
+                          setDiscountLine(l);
+                        }}
+                        title="Descuento en este producto"
+                      >
+                        {l.discountPct ? `-${l.discountPct}%` : '%'}
+                      </button>
+                      {onAddExtra && (
+                        <button
+                          type="button"
+                          style={{
+                            background: 'transparent',
+                            border: 'none',
+                            borderRadius: '4px',
+                            color: 'var(--ocre)',
+                            fontSize: '11px',
+                            fontWeight: 600,
+                            padding: '1px 4px',
+                            opacity: 0.85,
+                            cursor: 'pointer',
+                          }}
+                          onClick={() => onAddExtra(l.key)}
+                          title="Agregar extra a esta pizza"
+                        >
+                          +extra
+                        </button>
+                      )}
+                    </>
                   )}
                 </div>
               </div>
@@ -220,7 +266,7 @@ export function Cart({
           <strong>{formatARS(total)}</strong>
         </div>
 
-        {onDefer ? (
+        {onDefer && showCheckout ? (
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
             <button
               className={`t-btn ${primaryAction === 'defer' ? 't-btn--primary' : 'method-btn'} cart__pay`}
@@ -237,6 +283,14 @@ export function Cart({
               {checkoutLabel}
             </button>
           </div>
+        ) : onDefer && !showCheckout ? (
+          <button
+            className="t-btn t-btn--primary t-btn--block cart__pay"
+            disabled={lines.length === 0}
+            onClick={onDefer}
+          >
+            {deferLabel}
+          </button>
         ) : (
           <button
             className="t-btn t-btn--primary t-btn--block cart__pay"

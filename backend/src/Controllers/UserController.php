@@ -28,6 +28,7 @@ class UserController
             $pdo = Database::pdo();
             $cols = [
                 'username'        => "ALTER TABLE users ADD COLUMN username VARCHAR(60) NULL AFTER name",
+                'pin_hash'        => "ALTER TABLE users ADD COLUMN pin_hash VARCHAR(255) NULL DEFAULT NULL AFTER password_hash",
                 'allowed_modules' => "ALTER TABLE users ADD COLUMN allowed_modules TEXT NULL AFTER role",
                 'can_use_pos'     => "ALTER TABLE users ADD COLUMN can_use_pos TINYINT(1) NOT NULL DEFAULT 1 AFTER allowed_modules",
                 'staff_person_id' => "ALTER TABLE users ADD COLUMN staff_person_id INT NULL AFTER can_use_pos",

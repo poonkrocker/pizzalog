@@ -7,7 +7,7 @@ import { Button, Checkbox, Field, Select, Textarea } from '@/ui';
 const DEFAULT_CONFIG: ReceiptConfig = {
   show_logo: true,
   header_text: '',
-  footer_text: '¡Muchas gracias por su visita! Seguinos en @arrabbiata.pizza',
+  footer_text: '¡Muchas gracias por su visita!',
   show_customer_info: false,
   show_comments: false,
   language: 'es',
@@ -186,7 +186,7 @@ export function ReceiptConfigSection({ business }: { business: Business }) {
             rows={2}
             maxLength={500}
             value={config.footer_text ?? ''}
-            placeholder="ej: ¡Muchas gracias por su visita! Seguinos en Instagram @arrabbiata.pizza"
+            placeholder="ej: ¡Muchas gracias por su visita! Seguinos en Instagram @tupizzeria"
             onChange={(e) => set('footer_text', e.target.value)}
           />
         </Field>

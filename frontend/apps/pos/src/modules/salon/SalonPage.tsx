@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { formatARS, type FloorTable } from '@pizzalog/shared';
 import { useOnline } from '@/lib/network';
+import { formatTimeAR } from '@/lib/datetime';
 import { BarSheet } from './BarSheet';
 import { useFloor, useOpenSession, useOpenSessions } from './hooks';
 
@@ -199,12 +200,7 @@ export function SalonPage() {
                       </strong>
                       <small style={{ color: 'var(--muted)', fontSize: 12 }}>
                         {s.tables_label && s.label && !isBareBis ? `Mesa ${s.tables_label} · ` : ''}
-                        {s.opened_at
-                          ? new Date(s.opened_at.replace(' ', 'T')).toLocaleTimeString('es-AR', {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })
-                          : ''}
+                        {s.opened_at ? formatTimeAR(s.opened_at) : ''}
                       </small>
                     </div>
 
@@ -275,25 +271,51 @@ export function SalonPage() {
 
         {area && (
           <div className="floor-view">
-            {area.tables.map((t) => (
-              <button
-                key={t.id}
-                className={`floor-table floor-table--${t.status}${t.shape === 'round' ? ' is-round' : ''}`}
-                style={{
-                  left: `${(t.pos_x / BASE_W) * 100}%`,
-                  top: `${(t.pos_y / BASE_H) * 100}%`,
-                  width: `${(t.width / BASE_W) * 100}%`,
-                  height: `${(t.height / BASE_H) * 100}%`,
-                }}
-                disabled={open.isPending}
-                onClick={() => void tapTable(t)}
-              >
-                <span className="floor-table__label">{t.label}</span>
-                {((t.kind === 'bar' && t.open_count > 0) || t.open_count > 1) && (
-                  <span className="floor-table__count">{t.open_count}</span>
-                )}
-              </button>
-            ))}
+            {area.tables.map((t) => {
+              const isBillReq = t.session_status === 'bill_requested';
+              const sub = Number(t.session_subtotal ?? 0);
+              return (
+                <button
+                  key={t.id}
+                  className={`floor-table floor-table--${t.status}${t.shape === 'round' ? ' is-round' : ''}`}
+                  style={{
+                    left: `${(t.pos_x / BASE_W) * 100}%`,
+                    top: `${(t.pos_y / BASE_H) * 100}%`,
+                    width: `${(t.width / BASE_W) * 100}%`,
+                    height: `${(t.height / BASE_H) * 100}%`,
+                    ...(isBillReq
+                      ? {
+                          borderColor: 'var(--ocre)',
+                          boxShadow: '0 0 0 2px rgba(253, 183, 64, 0.55)',
+                        }
+                      : {}),
+                  }}
+                  disabled={open.isPending}
+                  onClick={() => void tapTable(t)}
+                >
+                  <span className="floor-table__label">
+                    {isBillReq ? `🧾 ${t.label}` : t.label}
+                  </span>
+                  {sub > 0 && (
+                    <span
+                      style={{
+                        display: 'block',
+                        fontSize: '11px',
+                        fontWeight: 700,
+                        color: 'var(--ocre)',
+                        lineHeight: 1.1,
+                        marginTop: '2px',
+                      }}
+                    >
+                      {formatARS(sub)}
+                    </span>
+                  )}
+                  {((t.kind === 'bar' && t.open_count > 0) || t.open_count > 1) && (
+                    <span className="floor-table__count">{t.open_count}</span>
+                  )}
+                </button>
+              );
+            })}
             {area.tables.length === 0 && (
               <p className="grid-empty">Este sector no tiene lugares cargados.</p>
             )}
@@ -308,6 +330,10 @@ export function SalonPage() {
           <span>
             <i className="dot dot--occupied" />
             Ocupada
+          </span>
+          <span>
+            <i className="dot" style={{ background: 'var(--ocre)' }} />
+            🧾 Cuenta pedida
           </span>
           <span>
             <i className="dot dot--bar" />

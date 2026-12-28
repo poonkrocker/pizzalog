@@ -12,6 +12,16 @@ export function useKitchenRounds() {
   });
 }
 
+export function useRecentlyServedRounds(enabled: boolean) {
+  const api = useApi();
+  return useQuery({
+    queryKey: ['kitchen', 'served'],
+    queryFn: () => api.kitchen.rounds(['served']).then((r) => r.rounds),
+    enabled,
+    refetchInterval: enabled ? 15000 : false,
+  });
+}
+
 export function useSetRoundStatus() {
   const api = useApi();
   const qc = useQueryClient();

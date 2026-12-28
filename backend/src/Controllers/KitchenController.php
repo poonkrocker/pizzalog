@@ -58,9 +58,11 @@ class KitchenController
         if (!in_array($status, self::STATES, true)) {
             Response::error('Estado inválido', 422);
         }
-        if (in_array($round['status'], self::FINAL, true)) {
-            $label = $round['status'] === 'served' ? 'servida' : 'cancelada';
-            Response::error('La comanda ya está ' . $label, 422);
+        if ($round['status'] === 'cancelled') {
+            Response::error('La comanda ya está cancelada', 422);
+        }
+        if ($round['status'] === 'served' && !in_array($status, ['ready', 'preparing'], true)) {
+            Response::error('La comanda ya está servida', 422);
         }
 
         $this->repo->updateStatus($bid, $id, $status);

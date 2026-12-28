@@ -37,12 +37,19 @@ class TableCheckoutService
         ?int $cashSessionId = null,
         ?string $note = null,
         float $discount = 0.0,
-        array $payments = []
+        array $payments = [],
+        float $surcharge = 0.0
     ): array {
         $items = $this->sessions->getOrderedItems($bid, $sessionId);
         if ($items === []) {
             $this->sessions->markClosed($bid, $sessionId);
             return [];
+        }
+
+        $surcharge = max(0.0, round($surcharge, 2));
+        if ($surcharge > 0) {
+            $surchargeTag = sprintf('[Recargo +$%s]', number_format($surcharge, 0, ',', '.'));
+            $note = $note ? ($note . ' ' . $surchargeTag) : $surchargeTag;
         }
 
         $validPayments = [];
@@ -96,38 +103,34 @@ class TableCheckoutService
                     ];
                 }, $items);
 
-                $n = count($validPayments);
-                foreach ($validPayments as $idx => $pay) {
-                    $amt = $pay['amount'];
-                    $lbl = $pay['label'];
-                    $normalizedMethod = SaleController::normalizePaymentMethod($pay['payment_method']);
-                    $payNote = 'Pago ' . ($idx + 1) . '/' . $n
-                        . ($lbl !== '' ? " ($lbl)" : '')
-                        . ($note ? ' · ' . $note : '');
+                $normalizedPayments = array_map(static fn(array $pay): array => [
+                    'amount'         => $pay['amount'],
+                    'payment_method' => SaleController::normalizePaymentMethod($pay['payment_method']),
+                    'label'          => $pay['label'],
+                ], $validPayments);
 
-                    if ($idx === 0) {
-                        $saleIds[] = $this->sales->create(
-                            $bid, $userId, $lines, $normalizedMethod,
-                            max(0.0, $discount), $saleChannel, $cashSessionId, null, $payNote, $sessionId, false, $amt
-                        );
-                    } else {
-                        $partLines = [[
-                            'product_id'   => null,
-                            'variant_id'   => null,
-                            'product_name' => 'Cobro compartido ' . ($idx + 1) . '/' . $n . ($lbl !== '' ? " ($lbl)" : ''),
-                            'unit_price'   => $amt,
-                            'quantity'     => 1.0,
-                            'line_total'   => $amt,
-                            'track_stock'  => false,
-                        ]];
-                        $saleIds[] = $this->sales->create(
-                            $bid, $userId, $partLines, $normalizedMethod,
-                            0.0, $saleChannel, $cashSessionId, null, $payNote, $sessionId, false, $amt
-                        );
+                $primary = $normalizedPayments[0];
+                foreach ($normalizedPayments as $pay) {
+                    if ($pay['amount'] > $primary['amount']) {
+                        $primary = $pay;
                     }
                 }
+
+                $subtotal = array_reduce($lines, static fn($acc, $l) => $acc + $l['line_total'], 0.0);
+                $sumPayments = round(array_reduce($normalizedPayments, static fn($a, $p) => $a + $p['amount'], 0.0), 2);
+                $expectedTotal = max(0.0, round($subtotal - max(0.0, $discount) + $surcharge, 2));
+                $overrideTotal = $surcharge > 0
+                    ? $expectedTotal
+                    : (abs($sumPayments - round($subtotal - max(0.0, $discount), 2)) > 0.01 ? $sumPayments : null);
+
+                $saleIds[] = $this->sales->create(
+                    $bid, $userId, $lines, $primary['payment_method'],
+                    max(0.0, $discount), $saleChannel, $cashSessionId, null, $note,
+                    $sessionId, false, $overrideTotal, null, $normalizedPayments
+                );
             } else {
                 $remainingDiscount = max(0.0, $discount);
+                $surchargeApplied  = false;
                 foreach ($groups as $g) {
                     $lines = array_map(static function (array $it): array {
                         return [
@@ -149,9 +152,15 @@ class TableCheckoutService
                         count($validPayments) === 1 ? $validPayments[0]['payment_method'] : $g['payment_method']
                     );
 
+                    $overrideTotal = null;
+                    if ($surcharge > 0 && !$surchargeApplied) {
+                        $overrideTotal    = max(0.0, round($groupSubtotal - $groupDiscount + $surcharge, 2));
+                        $surchargeApplied = true;
+                    }
+
                     $saleIds[] = $this->sales->create(
                         $bid, $userId, $lines, $normalizedMethod,
-                        $groupDiscount, $saleChannel, $cashSessionId, null, $note, $sessionId
+                        $groupDiscount, $saleChannel, $cashSessionId, null, $note, $sessionId, false, $overrideTotal
                     );
                 }
             }

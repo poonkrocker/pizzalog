@@ -265,6 +265,16 @@ class TableRepository
                        JOIN table_sessions s ON s.id = st.session_id
                       WHERE st.table_id = t.id AND s.status IN ("open", "bill_requested")
                       LIMIT 1) AS session_id,
+                    (SELECT s.status FROM session_tables st
+                       JOIN table_sessions s ON s.id = st.session_id
+                      WHERE st.table_id = t.id AND s.status IN ("open", "bill_requested")
+                      ORDER BY (s.status = "bill_requested") DESC, s.id ASC
+                      LIMIT 1) AS session_status,
+                    (SELECT COALESCE(SUM(i.qty * i.unit_price), 0)
+                       FROM session_tables st
+                       JOIN table_sessions s ON s.id = st.session_id
+                       JOIN table_round_items i ON i.session_id = s.id AND i.status = "ordered"
+                      WHERE st.table_id = t.id AND s.status IN ("open", "bill_requested")) AS session_subtotal,
                     (SELECT COUNT(*) FROM session_tables st
                        JOIN table_sessions s ON s.id = st.session_id
                       WHERE st.table_id = t.id AND s.status IN ("open", "bill_requested")) AS open_count
@@ -289,21 +299,23 @@ class TableRepository
                 continue; // área sin mesas
             }
             $areas[$areaId]['tables'][] = [
-                'id'         => (int) $r['id'],
-                'label'      => $r['label'],
-                'kind'       => $r['kind'],
-                'capacity'   => (int) $r['capacity'],
-                'shape'      => $r['shape'],
-                'pos_x'      => (int) $r['pos_x'],
-                'pos_y'      => (int) $r['pos_y'],
-                'width'      => (int) $r['width'],
-                'height'     => (int) $r['height'],
-                'rotation'   => (int) $r['rotation'],
-                'open_count' => (int) $r['open_count'],
-                'status'     => $r['kind'] === 'bar'
+                'id'               => (int) $r['id'],
+                'label'            => $r['label'],
+                'kind'             => $r['kind'],
+                'capacity'         => (int) $r['capacity'],
+                'shape'            => $r['shape'],
+                'pos_x'            => (int) $r['pos_x'],
+                'pos_y'            => (int) $r['pos_y'],
+                'width'            => (int) $r['width'],
+                'height'           => (int) $r['height'],
+                'rotation'         => (int) $r['rotation'],
+                'open_count'       => (int) $r['open_count'],
+                'status'           => $r['kind'] === 'bar'
                     ? 'bar'
                     : ($r['session_id'] !== null ? 'occupied' : 'free'),
-                'session_id' => $r['session_id'] !== null ? (int) $r['session_id'] : null,
+                'session_id'       => $r['session_id'] !== null ? (int) $r['session_id'] : null,
+                'session_status'   => $r['session_status'] !== null ? (string) $r['session_status'] : null,
+                'session_subtotal' => round((float) ($r['session_subtotal'] ?? 0), 2),
             ];
         }
 

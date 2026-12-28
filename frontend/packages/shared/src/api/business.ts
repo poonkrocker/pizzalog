@@ -1,5 +1,5 @@
 import type { ApiClient } from './client';
-import type { Business, BusinessHour, BusinessTheme, ReceiptConfig, SocialLink } from '../types';
+import type { Business, BusinessHour, BusinessTheme, PosConfig, ReceiptConfig, SocialLink } from '../types';
 
 export interface BusinessUpdateInput {
   name: string;
@@ -17,6 +17,7 @@ export interface BusinessUpdateInput {
   pay_methods_delivery?: string[];
   theme?: BusinessTheme | null;
   receipt_config?: ReceiptConfig | null;
+  pos_config?: Partial<PosConfig> | null;
 }
 
 export interface BusinessHoursResponse {

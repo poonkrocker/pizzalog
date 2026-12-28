@@ -99,6 +99,36 @@ class TableSessionRepository
         }
     }
 
+    /** Actualiza label, party_size y/o note de una cuenta abierta. */
+    public function updateSession(int $bid, int $id, array $fields): bool
+    {
+        $sets   = [];
+        $params = [];
+        if (array_key_exists('label', $fields)) {
+            $sets[]   = 'label = ?';
+            $params[] = $fields['label'];
+        }
+        if (array_key_exists('party_size', $fields)) {
+            $sets[]   = 'party_size = ?';
+            $params[] = $fields['party_size'];
+        }
+        if (array_key_exists('note', $fields)) {
+            $sets[]   = 'note = ?';
+            $params[] = $fields['note'];
+        }
+        if ($sets === []) {
+            return true;
+        }
+        $params[] = $id;
+        $params[] = $bid;
+        $stmt = Database::pdo()->prepare(
+            'UPDATE table_sessions SET ' . implode(', ', $sets) . '
+              WHERE id = ? AND business_id = ? AND status IN ("open", "bill_requested")'
+        );
+        $stmt->execute($params);
+        return $stmt->rowCount() >= 0;
+    }
+
     // --- Lectura ------------------------------------------------------
 
     public function getSession(int $bid, int $id): ?array

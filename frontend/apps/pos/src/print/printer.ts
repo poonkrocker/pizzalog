@@ -1,12 +1,23 @@
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import { Preferences } from '@capacitor/preferences';
 import { BluetoothSerial } from '@e-is/capacitor-bluetooth-serial';
+import { buildCashDrawerPulse } from './escpos';
+import { enqueuePrintJob, parseTcpAddress } from './printQueue';
 import { comandaTicket } from './tickets';
+
+export { enqueuePrintJob, parseTcpAddress };
+
+interface TcpPrinterPluginInterface {
+  send(opts: { host: string; port?: number; dataBase64: string; timeoutMs?: number }): Promise<{ ok: boolean; bytes: number }>;
+}
+
+const TcpPrinter = registerPlugin<TcpPrinterPluginInterface>('TcpPrinter');
 
 export interface ConfiguredPrinter {
   id: string;
   name: string;
-  address: string;
+  address: string; // MAC Bluetooth o "tcp://192.168.1.50:9100"
+  transport?: 'bluetooth' | 'tcp';
   alias: string; // e.g. "Cocina", "Barra / Bebidas", "Horno", "Caja"
   width: 32 | 48;
   categoryIds?: number[];
@@ -33,6 +44,7 @@ export interface PrinterSettings {
   width: 32 | 48; // 32 = papel 58mm · 48 = papel 80mm
   autoTicket: boolean; // imprimir ticket al cobrar
   autoComanda: boolean; // imprimir comanda al enviar a cuenta
+  openDrawerOnCash?: boolean; // abrir cajón RJ11 automáticamente al cobrar en efectivo
   useDigitalKds: boolean; // mostrar/usar comandera digital en cocina (false = comandas en papel y pincho)
   printers?: ConfiguredPrinter[];
   comandaSplitMode?: 'unified' | 'by_category' | 'by_printer';
@@ -56,12 +68,22 @@ const DEFAULTS: PrinterSettings = {
   width: 32,
   autoTicket: false,
   autoComanda: false,
+  openDrawerOnCash: false,
   useDigitalKds: true,
   printers: [],
   comandaSplitMode: 'by_category',
 };
 
 export const isNative = () => Capacitor.isNativePlatform();
+
+function binaryStringToBase64(data: string): string {
+  // btoa requiere caracteres 0..255 (Latin-1), exactamente el formato de Esc
+  let normalized = '';
+  for (let i = 0; i < data.length; i++) {
+    normalized += String.fromCharCode(data.charCodeAt(i) & 0xff);
+  }
+  return btoa(normalized);
+}
 
 export async function getPrinterSettings(): Promise<PrinterSettings> {
   const { value } = await Preferences.get({ key: KEY });
@@ -97,29 +119,7 @@ export async function listDevices(): Promise<BtDevice[]> {
     .map((d) => ({ name: d.name || d.address, address: d.address }));
 }
 
-/**
- * Envía un payload ESC/POS a la impresora configurada o a la dirección indicada.
- *
- * Muchas impresoras térmicas SPP económicas solo aceptan RFCOMM sin
- * autenticación (insecure). Se intenta primero la conexión normal y, si falla,
- * la conexión insecure. El ticket se manda en bloques para evitar que algunos
- * buffers pequeños de impresora descarten parte o todo el contenido.
- */
-export async function printRaw(payload: string, targetAddress?: string): Promise<void> {
-  if (!isNative()) {
-    // Modo emulación en navegador para pruebas
-    console.log('[ESC/POS simulated print]:\n' + payload);
-    return;
-  }
-  const s = await getPrinterSettings();
-  const address = targetAddress || s.address || s.printers?.[0]?.address;
-  if (!address) {
-    throw new Error('No hay ninguna impresora configurada ni seleccionada. Elegila en Ajustes.');
-  }
-  if (!payload) {
-    throw new Error('El ticket está vacío; no hay nada para imprimir.');
-  }
-
+async function sendBluetoothPayload(address: string, payload: string, label: string): Promise<void> {
   await BluetoothSerial.enable();
 
   // Si había una conexión previa colgada, desconectar preventivamente antes de reconectar
@@ -147,13 +147,11 @@ export async function printRaw(payload: string, targetAddress?: string): Promise
         const detail = error instanceof Error ? error.message : String(error ?? '');
         const previous = lastConnectError instanceof Error ? lastConnectError.message : String(lastConnectError ?? '');
         throw new Error(
-          `No se pudo conectar con ${s.name ?? address} por Bluetooth. ${detail || previous || 'Verificá que esté encendida, emparejada y fuera de otra conexión.'}`,
+          `No se pudo conectar con ${label} por Bluetooth. ${detail || previous || 'Verificá que esté encendida, emparejada y fuera de otra conexión.'}`,
         );
       }
     }
 
-    // ESC/POS se genera como ASCII, por lo que cortar el string no divide
-    // caracteres multibyte. Escrituras secuenciales respetan el orden del ticket.
     const chunkSize = 128;
     for (let offset = 0; offset < payload.length; offset += chunkSize) {
       await BluetoothSerial.write({
@@ -177,6 +175,40 @@ export async function printRaw(payload: string, targetAddress?: string): Promise
   }
 }
 
+/**
+ * Envía un payload ESC/POS a la impresora configurada (Bluetooth SPP o Red TCP/IP puerto 9100).
+ * Todas las impresiones pasan por la cola FIFO serializada para evitar colisiones.
+ */
+export function printRaw(payload: string, targetAddress?: string): Promise<void> {
+  return enqueuePrintJob(async () => {
+    if (!isNative()) {
+      console.log('[ESC/POS simulated print]:\n' + payload);
+      return;
+    }
+    const s = await getPrinterSettings();
+    const address = targetAddress || s.address || s.printers?.[0]?.address;
+    if (!address) {
+      throw new Error('No hay ninguna impresora configurada ni seleccionada. Elegila en Ajustes.');
+    }
+    if (!payload) {
+      throw new Error('El ticket está vacío; no hay nada para imprimir.');
+    }
+
+    const tcp = parseTcpAddress(address);
+    if (tcp) {
+      await TcpPrinter.send({
+        host: tcp.host,
+        port: tcp.port,
+        dataBase64: binaryStringToBase64(payload),
+        timeoutMs: 4500,
+      });
+      return;
+    }
+
+    await sendBluetoothPayload(address, payload, s.name ?? address);
+  });
+}
+
 export async function tryPrint(payload: string, targetAddress?: string): Promise<string | null> {
   try {
     await printRaw(payload, targetAddress);
@@ -184,6 +216,11 @@ export async function tryPrint(payload: string, targetAddress?: string): Promise
   } catch (e) {
     return e instanceof Error ? e.message : 'No se pudo comunicar con la impresora';
   }
+}
+
+/** Envía pulso ESC p de apertura al cajón de dinero conectado a la impresora principal. */
+export async function openCashDrawer(targetAddress?: string): Promise<string | null> {
+  return tryPrint(buildCashDrawerPulse(0), targetAddress);
 }
 
 export interface ComandaItem {
@@ -200,6 +237,7 @@ export interface DispatchComandasInput {
   roundNumber?: number;
   lines: ComandaItem[];
   isReprint?: boolean;
+  isCancellation?: boolean;
 }
 
 /** Despacha e imprime comandas, organizando los tickets por comandera física de forma robusta */
@@ -330,6 +368,7 @@ export async function dispatchComandas(input: DispatchComandasInput): Promise<{
       groupTitle: g.title || undefined,
       roundNumber: input.roundNumber,
       isReprint: input.isReprint,
+      isCancellation: input.isCancellation,
     });
 
     if (!jobsByAddress.has(addr)) {

@@ -16,5 +16,27 @@ export function authApi(client: ApiClient) {
         current_password,
         new_password,
       }),
+    operators: () =>
+      client.get<{
+        operators: Array<{
+          id: number;
+          name: string;
+          username: string | null;
+          role: string;
+          has_pin: boolean;
+        }>;
+      }>('/auth/operators'),
+    setPin: (pin: string | null, user_id?: number) =>
+      client.post<{ has_pin: boolean }>('/auth/set-pin', {
+        pin,
+        ...(user_id ? { user_id } : {}),
+      }),
+    pinLogin: (user_id: number, pin: string) =>
+      client.post<{ token: string; user: User }>('/auth/pin-login', { user_id, pin }),
+    verifySupervisorPin: (pin: string) =>
+      client.post<{ authorized: boolean; supervisor: { id: number; name: string; role: string } }>(
+        '/auth/verify-supervisor-pin',
+        { pin },
+      ),
   };
 }

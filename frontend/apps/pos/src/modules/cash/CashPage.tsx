@@ -2,16 +2,33 @@ import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { formatARS } from '@pizzalog/shared';
 import { useCashMovement, useCloseCashSession, useCurrentCashSession, useOpenCashSession } from './hooks';
-import { config } from '@/lib/config';
+import { useAuth } from '@/lib/auth';
+import { useBusiness } from '@/lib/business';
+import { formatTimeAR } from '@/lib/datetime';
+import { canAccessCash } from '@/lib/permissions';
+import { ConfirmModal, useToast } from '@/ui/Feedback';
 import { cashCloseTicket } from '@/print/tickets';
-import { getPrinterSettings, isNative, tryPrint } from '@/print/printer';
+import { getPrinterSettings, isNative, openCashDrawer, tryPrint } from '@/print/printer';
+import { useOpenSessions } from '@/modules/salon/hooks';
+import { useSync } from '@/offline/sync';
+import { ShiftSalesModal } from './ShiftSalesModal';
+
+const ARS_DENOMS = [20000, 10000, 2000, 1000, 500, 200, 100] as const;
 
 export function CashPage() {
   const navigate = useNavigate();
-  const { data: session, isLoading, isError, error: queryError } = useCurrentCashSession();
+  const { user } = useAuth();
+  const { businessName } = useBusiness();
+  const { notify } = useToast();
+  const { data: session, isLoading, error: queryError } = useCurrentCashSession();
+  const openSessionsQuery = useOpenSessions();
+  const { pendingCount, failedCount } = useSync();
   const openCash = useOpenCashSession();
   const addMovement = useCashMovement();
   const closeCash = useCloseCashSession();
+
+  const openTablesCount = (openSessionsQuery.data ?? []).length;
+  const unsyncedCount = pendingCount + failedCount;
 
   // Estados de apertura
   const [openingAmount, setOpeningAmount] = useState<number>(0);
@@ -26,11 +43,16 @@ export function CashPage() {
   const [movError, setMovError] = useState<string | null>(null);
 
   const [closeOpen, setCloseOpen] = useState(false);
+  const [confirmCloseOpen, setConfirmCloseOpen] = useState(false);
   const [closingAmount, setClosingAmount] = useState<string>('');
   const [closeNote, setCloseNote] = useState<string>('');
   const [closeError, setCloseError] = useState<string | null>(null);
+  const [blindClose, setBlindClose] = useState<boolean>(user?.role === 'cashier');
+  const [showBillCounter, setShowBillCounter] = useState<boolean>(false);
+  const [billCounts, setBillCounts] = useState<Record<number, number>>({});
   const [lastClosePrint, setLastClosePrint] = useState<string | null>(null);
   const [printMsg, setPrintMsg] = useState<string | null>(null);
+  const [shiftSalesOpen, setShiftSalesOpen] = useState(false);
 
   const isOpen = Boolean(session && session.status === 'open');
 
@@ -55,11 +77,23 @@ export function CashPage() {
   const countedAmount = parseFloat(closingAmount) || 0;
   const difference = closingAmount.trim() === '' ? 0 : countedAmount - expectedAmount;
 
+  if (!canAccessCash(user?.role)) {
+    return (
+      <div className="boot">
+        <p>Tu rol no tiene acceso al control de caja.</p>
+        <button className="t-btn t-btn--primary" onClick={() => navigate('/')}>
+          Volver al inicio
+        </button>
+      </div>
+    );
+  }
+
   async function handleOpen() {
     setOpenError(null);
     try {
       await openCash.mutateAsync({ openingAmount: Math.max(0, openingAmount), note: openNote.trim() || undefined });
       setOpenNote('');
+      notify('Turno de caja abierto.', 'success');
     } catch (err) {
       setOpenError(err instanceof Error ? err.message : 'No se pudo abrir la caja');
     }
@@ -77,19 +111,28 @@ export function CashPage() {
       setMovementOpen(false);
       setMovAmount('');
       setMovReason('');
+      notify('Movimiento registrado.', 'success');
     } catch (err) {
       setMovError(err instanceof Error ? err.message : 'No se pudo registrar el movimiento');
     }
   }
 
-  async function handleClose() {
+  function requestCloseConfirm() {
     setCloseError(null);
     const amt = parseFloat(closingAmount);
     if (isNaN(amt) || amt < 0) {
       setCloseError('Ingresá el monto contado en el cajón');
       return;
     }
-    if (!confirm(`¿Confirmás el cierre de turno?\nEfectivo contado: ${formatARS(amt)}\nDiferencia: ${formatARS(difference)}`)) {
+    setConfirmCloseOpen(true);
+  }
+
+  async function executeClose() {
+    setCloseError(null);
+    const amt = parseFloat(closingAmount);
+    if (isNaN(amt) || amt < 0) {
+      setCloseError('Ingresá el monto contado en el cajón');
+      setConfirmCloseOpen(false);
       return;
     }
     try {
@@ -106,7 +149,7 @@ export function CashPage() {
       try {
         const settings = await getPrinterSettings();
         const payload = cashCloseTicket({
-          businessName: config.businessName,
+          businessName,
           session: closedSession,
           width: settings.width,
         });
@@ -117,14 +160,17 @@ export function CashPage() {
             if (err) setPrintMsg(err);
           });
         }
-      } catch (printErr: any) {
+      } catch (printErr) {
         console.error('Error al generar ticket de cierre:', printErr);
       }
 
+      setConfirmCloseOpen(false);
       setCloseOpen(false);
       setClosingAmount('');
       setCloseNote('');
+      notify('Turno cerrado correctamente.', 'success');
     } catch (err) {
+      setConfirmCloseOpen(false);
       setCloseError(err instanceof Error ? err.message : 'No se pudo cerrar la caja');
     }
   }
@@ -156,9 +202,27 @@ export function CashPage() {
         </span>
       </div>
 
-      <h1 className="page-title" style={{ fontSize: '24px', margin: '0 0 16px 0', color: 'var(--text)' }}>
-        Control de Turno & Caja
-      </h1>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', marginBottom: '16px', flexWrap: 'wrap' }}>
+        <h1 className="page-title" style={{ fontSize: '24px', margin: 0, color: 'var(--text)' }}>
+          Control de Turno & Caja
+        </h1>
+        <button
+          type="button"
+          className="t-btn"
+          style={{
+            minHeight: '36px',
+            padding: '6px 12px',
+            fontSize: '13px',
+            fontWeight: 700,
+            background: 'var(--surface-2)',
+            border: '1px solid var(--line)',
+            color: 'var(--text)',
+          }}
+          onClick={() => setShiftSalesOpen(true)}
+        >
+          🧾 Ventas del turno
+        </button>
+      </div>
 
       {lastClosePrint && (
         <div
@@ -189,7 +253,7 @@ export function CashPage() {
             onClick={async () => {
               const err = await tryPrint(lastClosePrint);
               if (err) setPrintMsg(err);
-              else alert('Enviado a la impresora');
+              else notify('Informe enviado a la impresora.', 'success');
             }}
           >
             🖨️ Re-imprimir Informe
@@ -307,7 +371,7 @@ export function CashPage() {
               {formatARS(expectedAmount)}
             </div>
             <div style={{ fontSize: '12px', color: 'var(--muted)' }}>
-              Abierto por {session.opened_by_name ?? 'Cajero'} a las {new Date(session.opened_at).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })}
+              Abierto por {session.opened_by_name ?? 'Cajero'} a las {formatTimeAR(session.opened_at)}
             </div>
           </div>
 
@@ -366,7 +430,7 @@ export function CashPage() {
           )}
 
           {/* Botones de acción del turno */}
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginBottom: '20px' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginBottom: '10px' }}>
             <button
               type="button"
               className="t-btn"
@@ -384,13 +448,35 @@ export function CashPage() {
               className="t-btn t-btn--primary"
               onClick={() => {
                 setCloseError(null);
-                setClosingAmount(String(expectedAmount));
+                setClosingAmount('');
+                setBillCounts({});
+                setBlindClose(user?.role === 'cashier');
                 setCloseOpen(true);
               }}
             >
               🔒 Cerrar Turno
             </button>
           </div>
+
+          <button
+            type="button"
+            className="t-btn t-btn--block"
+            style={{
+              marginBottom: '20px',
+              minHeight: '38px',
+              fontSize: '13px',
+              background: 'var(--surface-2)',
+              border: '1px solid var(--line)',
+              color: 'var(--text)',
+            }}
+            onClick={async () => {
+              const err = await openCashDrawer();
+              if (err) notify(`Cajón: ${err}`, 'warning');
+              else notify('🔓 Pulso de apertura enviado al cajón.', 'success');
+            }}
+          >
+            🔓 Abrir cajón de dinero
+          </button>
 
           {/* Movimientos de caja recientes */}
           <div style={{ background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: '14px', padding: '16px' }}>
@@ -420,7 +506,7 @@ export function CashPage() {
                         {m.type === 'in' ? '▲ Ingreso' : '▼ Retiro'}: {formatARS(m.amount)}
                       </div>
                       <div style={{ fontSize: '12px', color: 'var(--muted)' }}>
-                        {m.reason || 'Sin motivo'} · {new Date(m.created_at).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })}
+                        {m.reason || 'Sin motivo'} · {formatTimeAR(m.created_at)}
                       </div>
                     </div>
                   </div>
@@ -508,15 +594,155 @@ export function CashPage() {
       {/* MODAL CIERRE DE TURNO / ARQUEO */}
       {closeOpen && (
         <div className="overlay" onClick={() => !closeCash.isPending && setCloseOpen(false)}>
-          <div className="sheet" onClick={(e) => e.stopPropagation()}>
+          <div className="sheet sheet--tall" onClick={(e) => e.stopPropagation()}>
             <h2 className="sheet__title">Cierre de Turno & Arqueo</h2>
 
-            <div style={{ background: 'var(--surface-2)', padding: '12px', borderRadius: '10px', marginBottom: '16px', textAlign: 'center' }}>
-              <div style={{ fontSize: '13px', color: 'var(--muted)' }}>Efectivo calculado por sistema:</div>
-              <div style={{ fontSize: '22px', fontWeight: 800, color: 'var(--text)' }}>
-                {formatARS(expectedAmount)}
+            {/* Validaciones pre-cierre */}
+            {openTablesCount > 0 && (
+              <div
+                style={{
+                  background: 'rgba(253, 183, 64, 0.14)',
+                  border: '1px solid var(--ocre)',
+                  color: 'var(--ocre)',
+                  padding: '8px 10px',
+                  borderRadius: '8px',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  marginBottom: '10px',
+                }}
+              >
+                ⚠️ Hay <strong>{openTablesCount}</strong> {openTablesCount === 1 ? 'cuenta abierta' : 'cuentas abiertas'} en Salón sin cobrar.
               </div>
+            )}
+            {unsyncedCount > 0 && (
+              <div
+                style={{
+                  background: 'rgba(215, 56, 40, 0.16)',
+                  border: '1px solid var(--red)',
+                  color: '#f0a59b',
+                  padding: '8px 10px',
+                  borderRadius: '8px',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  marginBottom: '10px',
+                }}
+              >
+                ⚠️ Hay <strong>{unsyncedCount}</strong> ventas offline pendientes/con error de sincronización. Sincronizalas antes de cerrar para que entren en este arqueo.
+              </div>
+            )}
+
+            {/* Toggle Arqueo Ciego (admin/manager puede alternar; cajero arranca en ciego) */}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', gap: '8px' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: 'var(--muted)', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={blindClose}
+                  onChange={(e) => setBlindClose(e.target.checked)}
+                />
+                <span>🙈 Arqueo ciego (ocultar esperado al contar)</span>
+              </label>
+              <button
+                type="button"
+                className="t-btn"
+                style={{ minHeight: '30px', padding: '3px 8px', fontSize: '12px' }}
+                onClick={() => setShowBillCounter((v) => !v)}
+              >
+                {showBillCounter ? 'Ocultar billetes' : '🧮 Contar billetes'}
+              </button>
             </div>
+
+            {!blindClose && (
+              <div style={{ background: 'var(--surface-2)', padding: '10px', borderRadius: '10px', marginBottom: '12px', textAlign: 'center' }}>
+                <div style={{ fontSize: '12px', color: 'var(--muted)' }}>Efectivo calculado por sistema:</div>
+                <div style={{ fontSize: '20px', fontWeight: 800, color: 'var(--text)' }}>
+                  {formatARS(expectedAmount)}
+                </div>
+              </div>
+            )}
+
+            {/* Contador de billetes ARS */}
+            {showBillCounter && (
+              <div
+                style={{
+                  background: 'var(--surface-2)',
+                  border: '1px solid var(--line)',
+                  borderRadius: '10px',
+                  padding: '10px',
+                  marginBottom: '12px',
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fill, minmax(120px, 1fr))',
+                  gap: '6px',
+                }}
+              >
+                {ARS_DENOMS.map((denom) => {
+                  const qty = billCounts[denom] ?? 0;
+                  const updateQty = (nextQty: number) => {
+                    const safe = Math.max(0, nextQty);
+                    const nextMap = { ...billCounts, [denom]: safe };
+                    setBillCounts(nextMap);
+                    const totalBills = ARS_DENOMS.reduce(
+                      (acc, d) => acc + d * (nextMap[d] ?? 0),
+                      0,
+                    );
+                    setClosingAmount(String(totalBills));
+                  };
+                  return (
+                    <div
+                      key={denom}
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '4px',
+                        padding: '6px',
+                        borderRadius: '8px',
+                        background: 'var(--surface)',
+                        border: '1px solid var(--line)',
+                      }}
+                    >
+                      <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--ocre)' }}>
+                        {formatARS(denom)}
+                      </span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                        <button
+                          type="button"
+                          className="qty__btn"
+                          style={{ width: 26, height: 26, fontSize: 14 }}
+                          onClick={() => updateQty(qty - 1)}
+                        >
+                          −
+                        </button>
+                        <input
+                          type="number"
+                          min="0"
+                          value={qty || ''}
+                          placeholder="0"
+                          onChange={(e) => updateQty(parseInt(e.target.value, 10) || 0)}
+                          style={{
+                            width: '100%',
+                            textAlign: 'center',
+                            background: 'var(--surface-2)',
+                            border: '1px solid var(--line)',
+                            borderRadius: '6px',
+                            color: 'var(--text)',
+                            fontSize: '13px',
+                            fontWeight: 700,
+                            padding: '2px',
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="qty__btn"
+                          style={{ width: 26, height: 26, fontSize: 14 }}
+                          onClick={() => updateQty(qty + 1)}
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
             <label className="t-field">
               <span>Efectivo Contado en el Cajón ($):</span>
@@ -524,20 +750,20 @@ export function CashPage() {
                 type="number"
                 min="0"
                 step="100"
-                placeholder="0"
+                placeholder="Ingresá el efectivo contado"
                 value={closingAmount}
                 onChange={(e) => setClosingAmount(e.target.value)}
                 style={{ fontSize: '24px', fontWeight: 800, textAlign: 'center' }}
               />
             </label>
 
-            {/* Indicador de Diferencia en tiempo real */}
-            {closingAmount.trim() !== '' && (
+            {/* Indicador de Diferencia en tiempo real (oculto en modo arqueo ciego) */}
+            {!blindClose && closingAmount.trim() !== '' && (
               <div
                 style={{
                   padding: '10px',
                   borderRadius: '10px',
-                  marginBottom: '16px',
+                  marginBottom: '12px',
                   textAlign: 'center',
                   background: difference === 0 ? 'rgba(108, 192, 112, 0.15)' : difference < 0 ? 'rgba(215, 56, 40, 0.15)' : 'rgba(88, 166, 207, 0.15)',
                   border: `1px solid ${difference === 0 ? 'var(--success)' : difference < 0 ? 'var(--red)' : 'var(--sky)'}`,
@@ -579,13 +805,35 @@ export function CashPage() {
                 className="t-btn t-btn--primary"
                 style={{ flex: 1 }}
                 disabled={closeCash.isPending}
-                onClick={() => void handleClose()}
+                onClick={requestCloseConfirm}
               >
                 {closeCash.isPending ? 'Cerrando…' : 'Cerrar Turno'}
               </button>
             </div>
           </div>
         </div>
+      )}
+
+      {confirmCloseOpen && (
+        <ConfirmModal
+          title="Confirmar cierre de turno"
+          message={
+            blindClose
+              ? `Efectivo declarado: ${formatARS(countedAmount)}\nEl sistema calculará la diferencia automáticamente al cerrar.${openTablesCount > 0 ? `\n⚠️ Mesas abiertas: ${openTablesCount}` : ''}`
+              : `Efectivo contado: ${formatARS(countedAmount)}\nEsperado en sistema: ${formatARS(expectedAmount)}\nDiferencia: ${formatARS(difference)}`
+          }
+          confirmLabel="Sí, cerrar turno"
+          busy={closeCash.isPending}
+          onConfirm={() => void executeClose()}
+          onCancel={() => setConfirmCloseOpen(false)}
+        />
+      )}
+
+      {shiftSalesOpen && (
+        <ShiftSalesModal
+          cashSessionId={isOpen ? session?.id ?? null : null}
+          onClose={() => setShiftSalesOpen(false)}
+        />
       )}
     </div>
   );

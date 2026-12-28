@@ -46,6 +46,8 @@ export interface Product {
   image_url: string | null;
   track_stock: number;
   stock?: number;
+  stock_quantity?: number;
+  stock_min?: number;
   is_active: number;
   has_variants: number;
   is_combo: number;
@@ -137,6 +139,8 @@ export interface SaleItemInput {
   product_name: string;
   unit_price: number;
   quantity: number;
+  note?: string;
+  combo_selections?: ComboSelection[];
 }
 
 export interface PaymentSlice {
@@ -151,8 +155,10 @@ export interface SaleInput {
   payment_method: string;
   payments?: PaymentSlice[];
   discount?: number;
+  surcharge?: number;
   channel?: SaleChannel;
   cash_session_id?: number | null;
+  client_created_at?: string;
   note?: string;
 }
 
@@ -211,6 +217,21 @@ export interface ReceiptConfig {
   language?: string;
 }
 
+export type PosOrderChannel = 'salon' | 'takeaway' | 'delivery';
+export type PosDefaultChannelMode = PosOrderChannel | 'remember_last' | 'ask_first';
+export type PosPaymentFlow = 'pay_now' | 'defer_to_account';
+export type PosHomeRoute = '/' | '/venta' | '/salon' | '/cocina';
+
+export interface PosConfig {
+  default_channel: PosDefaultChannelMode;
+  enabled_channels: PosOrderChannel[];
+  default_payment_flow: PosPaymentFlow;
+  default_home_route: PosHomeRoute;
+  waiter_can_checkout: boolean;
+  apply_card_surcharge: boolean;
+  quick_notes: string[];
+}
+
 export interface Business {
   id: number;
   name: string;
@@ -229,6 +250,7 @@ export interface Business {
   pay_methods_delivery: string[];
   theme: BusinessTheme | null;
   receipt_config?: ReceiptConfig | null;
+  pos_config?: Partial<PosConfig> | null;
 }
 
 // --- Horarios de atención (gatean el pedido online, no la carta) -----------
@@ -283,6 +305,8 @@ export interface FloorTable {
   status: 'free' | 'occupied' | 'bar';
   open_count: number;
   session_id: number | null;
+  session_subtotal?: number;
+  session_status?: SessionStatus | null;
 }
 
 export interface FloorArea {

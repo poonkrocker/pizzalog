@@ -1,11 +1,10 @@
 /**
  * Constructor de tickets ESC/POS.
  *
- * Genera el chorro de bytes como string ASCII (códigos 0–127): los comandos
+ * Genera el chorro de bytes como string Latin-1/ASCII: los comandos
  * ESC/POS son bytes de control y el texto se translitera (á→a, ñ→n) para que
  * cualquier comandera térmica lo imprima bien, sin depender de la página de
- * códigos configurada en la impresora. El ajuste de acentos, si la impresora
- * de Arrabbiata los soporta, se hace después con el equipo real.
+ * códigos configurada en la impresora.
  */
 
 const ESC = '\x1b';
@@ -23,6 +22,41 @@ export function transliterate(s: string): string {
     .replace(/[—–]/g, '-')
     .replace(/[¡¿]/g, '') // los signos de apertura no existen en ASCII: se omiten
     .replace(/[^\x20-\x7e\n]/g, '?'); // cualquier otro no-ASCII
+}
+
+/** Comando ESC/POS estándar para abrir cajón de dinero conectado al puerto RJ11. */
+export function buildCashDrawerPulse(pin: 0 | 1 = 0): string {
+  return ESC + 'p' + String.fromCharCode(pin) + String.fromCharCode(25) + String.fromCharCode(250);
+}
+
+/**
+ * Codifica un bitmap monocromático (1 = negro, 0 = blanco) en formato ESC/POS GS v 0.
+ */
+export function encodeRasterBitmap(
+  widthPx: number,
+  heightPx: number,
+  monoPixels: Uint8Array,
+): string {
+  const bytesPerRow = Math.ceil(widthPx / 8);
+  const xL = bytesPerRow & 0xff;
+  const xH = (bytesPerRow >> 8) & 0xff;
+  const yL = heightPx & 0xff;
+  const yH = (heightPx >> 8) & 0xff;
+  let out = GS + 'v0' + String.fromCharCode(0, xL, xH, yL, yH);
+
+  for (let y = 0; y < heightPx; y++) {
+    for (let bx = 0; bx < bytesPerRow; bx++) {
+      let byteVal = 0;
+      for (let bit = 0; bit < 8; bit++) {
+        const x = bx * 8 + bit;
+        if (x < widthPx && monoPixels[y * widthPx + x]) {
+          byteVal |= 0x80 >> bit;
+        }
+      }
+      out += String.fromCharCode(byteVal);
+    }
+  }
+  return out;
 }
 
 export class Esc {
@@ -122,7 +156,13 @@ export class Esc {
     return this;
   }
 
-  /** Alimenta papel y corta (si la impresora tiene cortador; en comanderas portátiles como IT01 alimenta para poder cortar manualmente). */
+  /** Envía pulso de apertura al cajón de dinero conectado a la impresora térmica. */
+  openDrawer(pin: 0 | 1 = 0): this {
+    this.out += buildCashDrawerPulse(pin);
+    return this;
+  }
+
+  /** Alimenta papel y corta (si la impresora tiene cortador; en comanderas portátiles alimenta para cortar manualmente). */
   cut(): this {
     this.out += '\n\n\n\n\n' + GS + 'V' + String.fromCharCode(66) + String.fromCharCode(0);
     return this;

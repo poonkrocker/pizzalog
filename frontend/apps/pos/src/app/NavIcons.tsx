@@ -166,3 +166,24 @@ export function IconAjustes(props: SVGProps<SVGSVGElement>) {
     </svg>
   );
 }
+
+export function IconPedidos(props: SVGProps<SVGSVGElement>) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      width="22"
+      height="22"
+      {...props}
+    >
+      <circle cx="7" cy="17.5" r="2.3" />
+      <circle cx="17.5" cy="17.5" r="2.3" />
+      <path d="M5 17.5H3.5v-4.2l2.3-4.8h5.5v9M11.3 11.5h4.2l3 3.5v2.5h-1" />
+      <path d="M13 8.5h3.5" />
+    </svg>
+  );
+}

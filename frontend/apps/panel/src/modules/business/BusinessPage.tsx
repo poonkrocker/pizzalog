@@ -7,6 +7,7 @@ import { Button, Checkbox, Field, Input, Select, Textarea } from '@/ui';
 import { PageHeader } from '@/ui';
 import { ErrorState, Loading } from '@/ui';
 import { HoursSection } from './HoursSection';
+import { PosConfigSection } from './PosConfigSection';
 import { ReceiptConfigSection } from './ReceiptConfigSection';
 import { SocialSection } from './SocialSection';
 import { ImageCropModal } from '../products/ImageCropModal';
@@ -380,6 +381,7 @@ export function BusinessPage() {
         </div>
       </form>
 
+      <PosConfigSection business={form} />
       <ReceiptConfigSection business={form} />
       <SocialSection />
       <HoursSection />

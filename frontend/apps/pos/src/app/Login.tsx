@@ -6,7 +6,7 @@ import { useAuth } from '@/lib/auth';
 import { clearSavedCredentials, getSavedCredentials, saveCredentials } from '@/lib/storage';
 
 export function Login() {
-  const { user, login } = useAuth();
+  const { user, sessionExpired, login } = useAuth();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [remember, setRemember] = useState(true);
@@ -52,6 +52,22 @@ export function Login() {
         <h1 className="login-title">
           Pizzalog <span>TPV</span>
         </h1>
+        {sessionExpired && !error && (
+          <p
+            role="status"
+            style={{
+              background: 'rgba(253, 183, 64, 0.14)',
+              border: '1px solid var(--ocre)',
+              color: 'var(--ocre)',
+              borderRadius: '10px',
+              padding: '8px 10px',
+              fontSize: '13px',
+              marginBottom: '12px',
+            }}
+          >
+            Tu sesión expiró. Iniciá sesión nuevamente para continuar.
+          </p>
+        )}
         <form onSubmit={onSubmit}>
           <label className="t-field">
             <span>Usuario o Email</span>

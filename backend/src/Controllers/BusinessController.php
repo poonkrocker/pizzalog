@@ -16,11 +16,15 @@ final class BusinessController
 {
     private const FIELDS = 'id, name, slug, phone, address, google_maps_url, description,
                             logo_url, theme, accepts_online_orders, use_digital_kds, transfer_alias, card_surcharge_pct,
-                            pay_methods_pickup, pay_methods_delivery, receipt_config';
+                            pay_methods_pickup, pay_methods_delivery, receipt_config, pos_config';
 
     private const THEME_COLORS   = ['bg', 'accent', 'link', 'text'];
     private const THEME_PATTERNS = ['mosaico', 'liso', 'rayas', 'lunares'];
     private const PAY_METHODS    = ['cash', 'card', 'transfer', 'mp'];
+    private const POS_CHANNELS   = ['salon', 'takeaway', 'delivery'];
+    private const POS_DEFAULT_MODES = ['salon', 'takeaway', 'delivery', 'remember_last', 'ask_first'];
+    private const POS_PAY_FLOWS  = ['pay_now', 'defer_to_account'];
+    private const POS_HOME_ROUTES = ['/', '/venta', '/salon', '/cocina'];
 
     private static bool $ensured = false;
     private BusinessRepository $repo;
@@ -45,6 +49,10 @@ final class BusinessController
             $colReceipt = $pdo->query("SHOW COLUMNS FROM businesses LIKE 'receipt_config'")->fetch();
             if (!$colReceipt) {
                 $pdo->exec("ALTER TABLE businesses ADD COLUMN receipt_config TEXT NULL AFTER pay_methods_delivery");
+            }
+            $colPos = $pdo->query("SHOW COLUMNS FROM businesses LIKE 'pos_config'")->fetch();
+            if (!$colPos) {
+                $pdo->exec("ALTER TABLE businesses ADD COLUMN pos_config TEXT NULL AFTER receipt_config");
             }
             self::$ensured = true;
         } catch (\Throwable) {
@@ -92,81 +100,171 @@ final class BusinessController
             Response::error('Esa dirección ya está en uso por otro local', 422);
         }
 
-        $maps = trim((string) ($req->input('google_maps_url', '') ?? ''));
-        if ($maps !== '') {
-            if (!filter_var($maps, FILTER_VALIDATE_URL) || !preg_match('#^https?://#i', $maps)) {
-                Response::error('El link de Google Maps no parece una URL válida', 422);
-            }
-            if (mb_strlen($maps) > 255) {
-                Response::error('El link de Google Maps es demasiado largo', 422);
+        $curStmt = Database::pdo()->prepare('SELECT ' . self::FIELDS . ' FROM businesses WHERE id = ? LIMIT 1');
+        $curStmt->execute([$bid]);
+        $current = $curStmt->fetch();
+        if (!$current) {
+            Response::error('Negocio no encontrado', 404);
+        }
+
+        $has = static fn(string $k): bool => array_key_exists($k, $req->body);
+
+        $maps = $current['google_maps_url'];
+        if ($has('google_maps_url')) {
+            $mapsRaw = trim((string) ($req->input('google_maps_url', '') ?? ''));
+            if ($mapsRaw !== '') {
+                if (!filter_var($mapsRaw, FILTER_VALIDATE_URL) || !preg_match('#^https?://#i', $mapsRaw)) {
+                    Response::error('El link de Google Maps no parece una URL válida', 422);
+                }
+                if (mb_strlen($mapsRaw) > 255) {
+                    Response::error('El link de Google Maps es demasiado largo', 422);
+                }
+                $maps = $mapsRaw;
+            } else {
+                $maps = null;
             }
         }
 
-        $theme    = null;
-        $rawTheme = $req->input('theme');
-        if (is_array($rawTheme) && $rawTheme !== []) {
-            $clean = [];
-            foreach (self::THEME_COLORS as $k) {
-                if (isset($rawTheme[$k]) && $rawTheme[$k] !== '') {
-                    $c = strtolower(trim((string) $rawTheme[$k]));
-                    if (!preg_match('/^#[0-9a-f]{6}$/', $c)) {
-                        Response::error('Color inválido en el tema (usá formato #rrggbb)', 422);
+        $theme = $current['theme'];
+        if ($has('theme')) {
+            $theme    = null;
+            $rawTheme = $req->input('theme');
+            if (is_array($rawTheme) && $rawTheme !== []) {
+                $clean = [];
+                foreach (self::THEME_COLORS as $k) {
+                    if (isset($rawTheme[$k]) && $rawTheme[$k] !== '') {
+                        $c = strtolower(trim((string) $rawTheme[$k]));
+                        if (!preg_match('/^#[0-9a-f]{6}$/', $c)) {
+                            Response::error('Color inválido en el tema (usá formato #rrggbb)', 422);
+                        }
+                        $clean[$k] = $c;
                     }
-                    $clean[$k] = $c;
+                }
+                if (isset($rawTheme['pattern']) && $rawTheme['pattern'] !== '') {
+                    $pat = (string) $rawTheme['pattern'];
+                    if (!in_array($pat, self::THEME_PATTERNS, true)) {
+                        Response::error('Patrón de fondo inválido', 422);
+                    }
+                    $clean['pattern'] = $pat;
+                }
+                if ($clean !== []) {
+                    $theme = json_encode($clean, JSON_UNESCAPED_UNICODE);
                 }
             }
-            if (isset($rawTheme['pattern']) && $rawTheme['pattern'] !== '') {
-                $pat = (string) $rawTheme['pattern'];
-                if (!in_array($pat, self::THEME_PATTERNS, true)) {
-                    Response::error('Patrón de fondo inválido', 422);
-                }
-                $clean['pattern'] = $pat;
+        }
+
+        $transferAlias = $current['transfer_alias'];
+        if ($has('transfer_alias')) {
+            $ta = trim((string) ($req->input('transfer_alias', '') ?? ''));
+            if (mb_strlen($ta) > 255) {
+                Response::error('El texto de transferencia es demasiado largo (máx. 255)', 422);
             }
-            if ($clean !== []) {
-                $theme = json_encode($clean, JSON_UNESCAPED_UNICODE);
+            $transferAlias = $ta !== '' ? $ta : null;
+        }
+
+        $surcharge = (float) ($current['card_surcharge_pct'] ?? 0.0);
+        if ($has('card_surcharge_pct')) {
+            $s = $req->input('card_surcharge_pct');
+            $surcharge = ($s === null || $s === '') ? 0.0 : (float) $s;
+            if ($surcharge < 0 || $surcharge > 100) {
+                Response::error('El recargo por tarjeta debe estar entre 0 y 100', 422);
             }
         }
 
-        $transferAlias = trim((string) ($req->input('transfer_alias', '') ?? ''));
-        if (mb_strlen($transferAlias) > 255) {
-            Response::error('El texto de transferencia es demasiado largo (máx. 255)', 422);
+        $pickupEncoded = $current['pay_methods_pickup'];
+        if ($has('pay_methods_pickup')) {
+            $pickup = $this->cleanMethods($req->input('pay_methods_pickup'));
+            if ($pickup === []) {
+                Response::error('Elegí al menos una forma de pago para retiro en local', 422);
+            }
+            $pickupEncoded = $this->encodeMethods($pickup);
         }
 
-        $surcharge = $req->input('card_surcharge_pct');
-        $surcharge = ($surcharge === null || $surcharge === '') ? 0.0 : (float) $surcharge;
-        if ($surcharge < 0 || $surcharge > 100) {
-            Response::error('El recargo por tarjeta debe estar entre 0 y 100', 422);
+        $deliveryEncoded = $current['pay_methods_delivery'];
+        if ($has('pay_methods_delivery')) {
+            $delivery = $this->cleanMethods($req->input('pay_methods_delivery'));
+            if ($delivery === []) {
+                Response::error('Elegí al menos una forma de pago para envío a domicilio', 422);
+            }
+            $deliveryEncoded = $this->encodeMethods($delivery);
         }
 
-        $pickup   = $this->cleanMethods($req->input('pay_methods_pickup'));
-        $delivery = $this->cleanMethods($req->input('pay_methods_delivery'));
-        if ($pickup === []) {
-            Response::error('Elegí al menos una forma de pago para retiro en local', 422);
-        }
-        if ($delivery === []) {
-            Response::error('Elegí al menos una forma de pago para envío a domicilio', 422);
-        }
-
-        $opt = static fn (string $k) => (static function ($v) {
-            $v = trim((string) $v);
+        $opt = static function (string $k) use ($req, $has, $current): ?string {
+            if (!$has($k)) {
+                return $current[$k] !== null ? (string) $current[$k] : null;
+            }
+            $v = trim((string) ($req->input($k, '') ?? ''));
             return $v === '' ? null : $v;
-        })($req->input($k, '') ?? '');
+        };
 
-        $useDigitalKds = $req->input('use_digital_kds');
-        $useDigitalKdsBit = ($useDigitalKds === null) ? 1 : ((int) (bool) $useDigitalKds);
+        $acceptsOnlineBit = $has('accepts_online_orders')
+            ? (int) (bool) $req->input('accepts_online_orders')
+            : (int) ($current['accepts_online_orders'] ?? 1);
 
-        $receiptConfig = null;
-        $rawRc = $req->input('receipt_config');
-        if (is_array($rawRc) && $rawRc !== []) {
-            $cleanRc = [
-                'show_logo'          => (bool) ($rawRc['show_logo'] ?? true),
-                'header_text'        => isset($rawRc['header_text']) ? mb_substr(trim((string) $rawRc['header_text']), 0, 500) : null,
-                'footer_text'        => isset($rawRc['footer_text']) ? mb_substr(trim((string) $rawRc['footer_text']), 0, 500) : null,
-                'show_customer_info' => (bool) ($rawRc['show_customer_info'] ?? false),
-                'show_comments'      => (bool) ($rawRc['show_comments'] ?? false),
-                'language'           => isset($rawRc['language']) ? trim((string) $rawRc['language']) : 'es',
-            ];
-            $receiptConfig = json_encode($cleanRc, JSON_UNESCAPED_UNICODE);
+        $useDigitalKdsBit = $has('use_digital_kds')
+            ? (int) (bool) $req->input('use_digital_kds')
+            : (int) ($current['use_digital_kds'] ?? 1);
+
+        $receiptConfig = $current['receipt_config'];
+        if ($has('receipt_config')) {
+            $receiptConfig = null;
+            $rawRc = $req->input('receipt_config');
+            if (is_array($rawRc) && $rawRc !== []) {
+                $cleanRc = [
+                    'show_logo'          => (bool) ($rawRc['show_logo'] ?? true),
+                    'header_text'        => isset($rawRc['header_text']) ? mb_substr(trim((string) $rawRc['header_text']), 0, 500) : null,
+                    'footer_text'        => isset($rawRc['footer_text']) ? mb_substr(trim((string) $rawRc['footer_text']), 0, 500) : null,
+                    'show_customer_info' => (bool) ($rawRc['show_customer_info'] ?? false),
+                    'show_comments'      => (bool) ($rawRc['show_comments'] ?? false),
+                    'language'           => isset($rawRc['language']) ? trim((string) $rawRc['language']) : 'es',
+                ];
+                $receiptConfig = json_encode($cleanRc, JSON_UNESCAPED_UNICODE);
+            }
+        }
+
+        $posConfig = $current['pos_config'] ?? null;
+        if ($has('pos_config')) {
+            $posConfig = null;
+            $rawPc = $req->input('pos_config');
+            if (is_array($rawPc) && $rawPc !== []) {
+                $defCh = (string) ($rawPc['default_channel'] ?? 'takeaway');
+                if (!in_array($defCh, self::POS_DEFAULT_MODES, true)) {
+                    $defCh = 'takeaway';
+                }
+                $enabledRaw = is_array($rawPc['enabled_channels'] ?? null) ? $rawPc['enabled_channels'] : self::POS_CHANNELS;
+                $enabled = array_values(array_intersect(self::POS_CHANNELS, array_map('strval', $enabledRaw)));
+                if ($enabled === []) {
+                    $enabled = self::POS_CHANNELS;
+                }
+                $payFlow = (string) ($rawPc['default_payment_flow'] ?? 'pay_now');
+                if (!in_array($payFlow, self::POS_PAY_FLOWS, true)) {
+                    $payFlow = 'pay_now';
+                }
+                $homeRoute = (string) ($rawPc['default_home_route'] ?? '/');
+                if (!in_array($homeRoute, self::POS_HOME_ROUTES, true)) {
+                    $homeRoute = '/';
+                }
+                $quickNotes = [];
+                if (is_array($rawPc['quick_notes'] ?? null)) {
+                    foreach ($rawPc['quick_notes'] as $qn) {
+                        $t = mb_substr(trim((string) $qn), 0, 40);
+                        if ($t !== '' && !in_array($t, $quickNotes, true)) {
+                            $quickNotes[] = $t;
+                        }
+                        if (count($quickNotes) >= 20) break;
+                    }
+                }
+                $cleanPc = [
+                    'default_channel'      => $defCh,
+                    'enabled_channels'     => $enabled,
+                    'default_payment_flow' => $payFlow,
+                    'default_home_route'   => $homeRoute,
+                    'waiter_can_checkout'  => (bool) ($rawPc['waiter_can_checkout'] ?? false),
+                    'apply_card_surcharge' => (bool) ($rawPc['apply_card_surcharge'] ?? false),
+                    'quick_notes'          => $quickNotes,
+                ];
+                $posConfig = json_encode($cleanPc, JSON_UNESCAPED_UNICODE);
+            }
         }
 
         Database::pdo()->prepare(
@@ -174,16 +272,16 @@ final class BusinessController
                 SET name = ?, slug = ?, phone = ?, address = ?, google_maps_url = ?,
                     description = ?, logo_url = ?, theme = ?, accepts_online_orders = ?, use_digital_kds = ?,
                     transfer_alias = ?, card_surcharge_pct = ?,
-                    pay_methods_pickup = ?, pay_methods_delivery = ?, receipt_config = ?
+                    pay_methods_pickup = ?, pay_methods_delivery = ?, receipt_config = ?, pos_config = ?
               WHERE id = ?'
         )->execute([
-            $name, $slug, $opt('phone'), $opt('address'), $maps !== '' ? $maps : null,
+            $name, $slug, $opt('phone'), $opt('address'), $maps,
             $opt('description'), $opt('logo_url'), $theme,
-            (int) (bool) $req->input('accepts_online_orders', true),
+            $acceptsOnlineBit,
             $useDigitalKdsBit,
-            $transferAlias !== '' ? $transferAlias : null, $surcharge,
-            $this->encodeMethods($pickup), $this->encodeMethods($delivery),
-            $receiptConfig,
+            $transferAlias, $surcharge,
+            $pickupEncoded, $deliveryEncoded,
+            $receiptConfig, $posConfig,
             $bid,
         ]);
 
@@ -344,6 +442,7 @@ final class BusinessController
             'pay_methods_delivery'  => $this->decodeMethods($b['pay_methods_delivery']),
             'theme'                 => $b['theme'] !== null ? json_decode((string) $b['theme'], true) : null,
             'receipt_config'        => !empty($b['receipt_config']) ? json_decode((string) $b['receipt_config'], true) : null,
+            'pos_config'            => !empty($b['pos_config']) ? json_decode((string) $b['pos_config'], true) : null,
         ];
     }
 }

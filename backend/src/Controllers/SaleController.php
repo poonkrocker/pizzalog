@@ -104,16 +104,22 @@ class SaleController
             }
         }
 
+        $cashSessionProvided = array_key_exists('cash_session_id', $req->body);
         $cashSessionId = $req->input('cash_session_id');
         $cashSessionId = ($cashSessionId === null || $cashSessionId === '') ? null : (int) $cashSessionId;
-        if ($cashSessionId !== null && !$this->openSessionBelongs($bid, $cashSessionId)) {
+        if ($cashSessionId !== null && !$this->cashSessionBelongs($bid, $cashSessionId)) {
             $cashSessionId = null;
         }
-        if ($cashSessionId === null) {
+        if ($cashSessionId === null && !$cashSessionProvided) {
             $cashSessionId = $this->findCurrentOpenCashSessionId($bid);
         }
 
-        $channel = (string) $req->input('channel', 'counter');
+        $clientCreatedAt = $this->parseClientCreatedAt($req->input('client_created_at'));
+
+        $channel = trim((string) $req->input('channel', 'counter'));
+        if ($channel === 'salon') {
+            $channel = 'dine_in';
+        }
         $allowedChannels = ['counter', 'takeaway', 'delivery', 'web', 'whatsapp', 'pedidosya', 'rappi', 'phone', 'dine_in'];
         if (!in_array($channel, $allowedChannels, true)) {
             Response::error('Canal de venta inválido', 422);
@@ -188,6 +194,7 @@ class SaleController
                 'quantity'         => $qty,
                 'line_total'       => $lineTotal,
                 'track_stock'      => (int) $product['track_stock'] === 1,
+                'note'             => isset($it['note']) && is_string($it['note']) ? (trim($it['note']) ?: null) : null,
                 'combo_selections' => !empty($it['combo_selections']) && is_array($it['combo_selections'])
                     ? $it['combo_selections']
                     : null,
@@ -197,7 +204,14 @@ class SaleController
             Response::error('El descuento no puede superar el subtotal', 422);
         }
 
+        $surchargeRaw = $req->input('surcharge', 0);
+        $surcharge = (is_numeric($surchargeRaw) && (float) $surchargeRaw > 0) ? round((float) $surchargeRaw, 2) : 0.0;
+
         $note = trim((string) $req->input('note', '')) ?: null;
+        if ($surcharge > 0) {
+            $surchargeTag = sprintf('[Recargo +$%s]', number_format($surcharge, 0, ',', '.'));
+            $note = $note ? ($note . ' ' . $surchargeTag) : $surchargeTag;
+        }
         if ($cashSessionId === null) {
             $note = $note ? ($note . ' [Sin caja abierta]') : '[Sin caja abierta]';
         }
@@ -224,41 +238,33 @@ class SaleController
         $pdo = Database::pdo();
         $pdo->beginTransaction();
         try {
+            $expectedTotal = max(0.0, round($subtotal - $discount + $surcharge, 2));
             if (count($validPayments) > 1) {
-                $saleId = 0;
-                $n = count($validPayments);
-                foreach ($validPayments as $idx => $pay) {
-                    $amt = $pay['amount'];
-                    $lbl = $pay['label'];
-                    $payNote = 'Pago ' . ($idx + 1) . '/' . $n
-                        . ($lbl !== '' ? " ($lbl)" : '')
-                        . ($note ? ' · ' . $note : '');
-                    if ($idx === 0) {
-                        $saleId = $this->sales->create(
-                            $bid, $userId, $lines, $pay['payment_method'], $discount,
-                            $channel, $cashSessionId, $clientUuid, $payNote, null, $useDigitalKds, $amt
-                        );
-                    } else {
-                        $partLines = [[
-                            'product_id'   => null,
-                            'variant_id'   => null,
-                            'product_name' => 'Cobro compartido ' . ($idx + 1) . '/' . $n . ($lbl !== '' ? " ($lbl)" : ''),
-                            'unit_price'   => $amt,
-                            'quantity'     => 1.0,
-                            'line_total'   => $amt,
-                            'track_stock'  => false,
-                        ]];
-                        $this->sales->create(
-                            $bid, $userId, $partLines, $pay['payment_method'], 0.0,
-                            $channel, $cashSessionId, null, $payNote, null, false, $amt
-                        );
+                // Elegir como método principal en sales.payment_method el de mayor importe (compatibilidad ENUM)
+                // y guardar el desglose exacto en sale_payments (1 sola venta real, 1 factura ARCA, 1 anulación).
+                $primary = $validPayments[0];
+                foreach ($validPayments as $pay) {
+                    if ($pay['amount'] > $primary['amount']) {
+                        $primary = $pay;
                     }
                 }
+                $sumPayments = round(array_reduce($validPayments, static fn($a, $p) => $a + $p['amount'], 0.0), 2);
+                $overrideTotal = $surcharge > 0
+                    ? $expectedTotal
+                    : (abs($sumPayments - round($subtotal - $discount, 2)) > 0.01 ? $sumPayments : null);
+
+                $saleId = $this->sales->create(
+                    $bid, $userId, $lines, $primary['payment_method'], $discount,
+                    $channel, $cashSessionId, $clientUuid, $note, null, $useDigitalKds,
+                    $overrideTotal, $clientCreatedAt, $validPayments
+                );
             } else {
                 $finalMethod = count($validPayments) === 1 ? $validPayments[0]['payment_method'] : $paymentMethod;
+                $overrideTotal = $surcharge > 0 ? $expectedTotal : null;
                 $saleId = $this->sales->create(
                     $bid, $userId, $lines, $finalMethod, $discount,
-                    $channel, $cashSessionId, $clientUuid, $note, null, $useDigitalKds
+                    $channel, $cashSessionId, $clientUuid, $note, null, $useDigitalKds,
+                    $overrideTotal, $clientCreatedAt, $validPayments
                 );
             }
             $pdo->commit();
@@ -775,6 +781,23 @@ class SaleController
             return $i;
         }, $stmt->fetchAll());
 
+        $pdo = Database::pdo();
+        if (SaleService::ensureSalePaymentsSchema($pdo)) {
+            $pStmt = $pdo->prepare(
+                'SELECT id, payment_method, amount, label
+                   FROM sale_payments WHERE sale_id = ? ORDER BY id'
+            );
+            $pStmt->execute([(int) $sale['id']]);
+            $sale['payments'] = array_map(static fn(array $p): array => [
+                'id'             => (int) $p['id'],
+                'payment_method' => (string) $p['payment_method'],
+                'amount'         => (float) $p['amount'],
+                'label'          => $p['label'] !== null ? (string) $p['label'] : null,
+            ], $pStmt->fetchAll());
+        } else {
+            $sale['payments'] = [];
+        }
+
         return $sale;
     }
 
@@ -884,13 +907,32 @@ class SaleController
         return $id !== false ? (int) $id : null;
     }
 
-    private function openSessionBelongs(int $bid, int $sessionId): bool
+    private function cashSessionBelongs(int $bid, int $sessionId): bool
     {
         $stmt = Database::pdo()->prepare(
             'SELECT 1 FROM cash_sessions
-              WHERE id = ? AND business_id = ? AND status = "open" LIMIT 1'
+              WHERE id = ? AND business_id = ? LIMIT 1'
         );
         $stmt->execute([$sessionId, $bid]);
         return (bool) $stmt->fetch();
+    }
+
+    private function parseClientCreatedAt(mixed $raw): ?string
+    {
+        if (!is_string($raw) || trim($raw) === '') {
+            return null;
+        }
+        try {
+            $dt = new \DateTimeImmutable(trim($raw));
+            $now = new \DateTimeImmutable('now');
+            $diffSeconds = abs($now->getTimestamp() - $dt->getTimestamp());
+            // Aceptar timestamps offline dentro de una ventana razonable (±7 días)
+            if ($diffSeconds > 7 * 86400) {
+                return null;
+            }
+            return $dt->setTimezone($now->getTimezone())->format('Y-m-d H:i:s');
+        } catch (\Throwable) {
+            return null;
+        }
     }
 }

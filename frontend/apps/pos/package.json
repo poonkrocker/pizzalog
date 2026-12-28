@@ -1,6 +1,6 @@
 {
   "name": "@pizzalog/pos",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,6 +8,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
+    "test": "node --experimental-transform-types --import ./tests/ts-loader.mjs --test tests/pos-phase0-1.test.mjs tests/pos-phase2-3.test.mjs",
     "cap:sync": "cap sync",
     "cap:android": "cap add android",
     "cap:open": "cap open android",

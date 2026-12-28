@@ -157,6 +157,156 @@ class AuthController
         Response::ok(['changed' => true, 'message' => 'Contraseña actualizada correctamente']);
     }
 
+    /**
+     * GET /auth/operators — lista operadores activos habilitados para TPV del mismo negocio.
+     */
+    public function operators(Request $req): void
+    {
+        $bid = (int) $req->auth['business_id'];
+        $stmt = Database::pdo()->prepare(
+            'SELECT id, name, username, role, (pin_hash IS NOT NULL AND pin_hash != "") AS has_pin
+               FROM users
+              WHERE business_id = ? AND is_active = 1
+                AND (can_use_pos = 1 OR role = "admin")
+              ORDER BY name ASC'
+        );
+        $stmt->execute([$bid]);
+        $rows = array_map(static function (array $r): array {
+            return [
+                'id'       => (int) $r['id'],
+                'name'     => (string) $r['name'],
+                'username' => $r['username'],
+                'role'     => (string) $r['role'],
+                'has_pin'  => (bool) $r['has_pin'],
+            ];
+        }, $stmt->fetchAll());
+
+        Response::ok(['operators' => $rows]);
+    }
+
+    /**
+     * POST /auth/set-pin — Body: { pin: string|null, user_id?: int }
+     * Configura o elimina el PIN de 4 dígitos propio (o de otro usuario si es admin/manager).
+     */
+    public function setPin(Request $req): void
+    {
+        $bid         = (int) $req->auth['business_id'];
+        $requesterId = (int) $req->auth['user_id'];
+        $role        = (string) ($req->auth['role'] ?? '');
+        $targetId    = $req->input('user_id') ? (int) $req->input('user_id') : $requesterId;
+
+        if ($targetId !== $requesterId && !in_array($role, ['admin', 'manager'], true)) {
+            Response::error('Solo administradores o encargados pueden definir el PIN de otro operador', 403);
+        }
+
+        $pinRaw = $req->input('pin');
+        if ($pinRaw === null || trim((string) $pinRaw) === '') {
+            Database::pdo()
+                ->prepare('UPDATE users SET pin_hash = NULL WHERE id = ? AND business_id = ?')
+                ->execute([$targetId, $bid]);
+            Response::ok(['has_pin' => false]);
+        }
+
+        $pin = trim((string) $pinRaw);
+        if (!preg_match('/^\d{4}$/', $pin)) {
+            Response::error('El PIN debe tener exactamente 4 dígitos numéricos', 422);
+        }
+
+        $hash = password_hash($pin, PASSWORD_DEFAULT);
+        Database::pdo()
+            ->prepare('UPDATE users SET pin_hash = ? WHERE id = ? AND business_id = ?')
+            ->execute([$hash, $targetId, $bid]);
+
+        Response::ok(['has_pin' => true]);
+    }
+
+    /**
+     * POST /auth/pin-login — Body: { user_id: int, pin: string }
+     * Cambia rápidamente de operador dentro del mismo negocio validando su PIN de 4 dígitos.
+     */
+    public function pinLogin(Request $req): void
+    {
+        $bid      = (int) $req->auth['business_id'];
+        $targetId = (int) $req->input('user_id', 0);
+        $pin      = trim((string) $req->input('pin', ''));
+
+        if ($targetId <= 0 || !preg_match('/^\d{4}$/', $pin)) {
+            Response::error('Seleccioná un operador e ingresá un PIN de 4 dígitos', 422);
+        }
+
+        $stmt = Database::pdo()->prepare(
+            'SELECT u.id, u.business_id, u.name, u.username, u.email, u.pin_hash, u.role,
+                    u.allowed_modules, u.can_use_pos, u.staff_person_id, u.is_active,
+                    sp.code AS staff_code
+               FROM users u
+          LEFT JOIN staff_people sp ON sp.id = u.staff_person_id
+              WHERE u.id = ? AND u.business_id = ? AND u.is_active = 1
+              LIMIT 1'
+        );
+        $stmt->execute([$targetId, $bid]);
+        $user = $stmt->fetch();
+
+        if (!$user || empty($user['pin_hash']) || !password_verify($pin, (string) $user['pin_hash'])) {
+            Response::error('PIN incorrecto', 422);
+        }
+        if (isset($user['can_use_pos']) && (int) $user['can_use_pos'] === 0 && $user['role'] !== 'admin') {
+            Response::error('Este operador no tiene habilitado el acceso al TPV', 403);
+        }
+
+        $jwt = Config::get('jwt', []);
+        $token = Jwt::encode(
+            [
+                'sub'         => (int) $user['id'],
+                'business_id' => (int) $user['business_id'],
+                'role'        => $user['role'],
+            ],
+            (string) ($jwt['secret'] ?? ''),
+            (int) ($jwt['ttl'] ?? 28800),
+            (string) ($jwt['issuer'] ?? 'pizzalog')
+        );
+
+        Response::ok([
+            'token' => $token,
+            'user'  => $this->formatUser($user),
+        ]);
+    }
+
+    /**
+     * POST /auth/verify-supervisor-pin — Body: { pin: string }
+     * Valida un PIN de 4 dígitos perteneciente a un admin o manager activo del negocio.
+     */
+    public function verifySupervisorPin(Request $req): void
+    {
+        $bid = (int) $req->auth['business_id'];
+        $pin = trim((string) $req->input('pin', ''));
+        if (!preg_match('/^\d{4}$/', $pin)) {
+            Response::error('Ingresá un PIN de 4 dígitos', 422);
+        }
+
+        $stmt = Database::pdo()->prepare(
+            'SELECT id, name, role, pin_hash
+               FROM users
+              WHERE business_id = ? AND is_active = 1
+                AND role IN ("admin", "manager")
+                AND pin_hash IS NOT NULL AND pin_hash != ""'
+        );
+        $stmt->execute([$bid]);
+        foreach ($stmt->fetchAll() as $sup) {
+            if (password_verify($pin, (string) $sup['pin_hash'])) {
+                Response::ok([
+                    'authorized' => true,
+                    'supervisor' => [
+                        'id'   => (int) $sup['id'],
+                        'name' => (string) $sup['name'],
+                        'role' => (string) $sup['role'],
+                    ],
+                ]);
+            }
+        }
+
+        Response::error('PIN de supervisor inválido', 422);
+    }
+
     private function formatUser(array $user): array
     {
         $mods = null;

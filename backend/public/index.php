@@ -50,6 +50,7 @@ require dirname(__DIR__) . '/bootstrap.php';
 
 $router = new Router();
 $auth   = Auth::authenticate();
+$cashOps = Auth::requireRole(['admin', 'manager', 'cashier']); // operación de caja
 $manage = Auth::requireRole(['admin', 'manager']);  // crear/editar/borrar catálogo o empleado con permisos
 $admin  = Auth::requireRole(['admin']);             // gestión de usuarios
 $toolsAuth = ToolsAuth::authenticate();
@@ -61,6 +62,10 @@ $router->get('/', fn() => \Pizzalog\Core\Response::ok(['service' => 'pizzalog-ap
 $router->post('/auth/login', [AuthController::class, 'login']);
 $router->get('/auth/me', [AuthController::class, 'me'], [$auth]);
 $router->post('/auth/change-password', [AuthController::class, 'changePassword'], [$auth]);
+$router->get('/auth/operators', [AuthController::class, 'operators'], [$auth]);
+$router->post('/auth/set-pin', [AuthController::class, 'setPin'], [$auth]);
+$router->post('/auth/pin-login', [AuthController::class, 'pinLogin'], [$auth]);
+$router->post('/auth/verify-supervisor-pin', [AuthController::class, 'verifySupervisorPin'], [$auth]);
 
 // --- Pizzalog Tools (cuentas comerciales independientes de App) -------
 $router->post('/tools/auth/login', [ToolsAuthController::class, 'login']);
@@ -221,10 +226,10 @@ $router->post('/public/staff-portal/{code}/withdrawals', [StaffController::class
 $router->post('/public/staff-portal/{code}/hours', [StaffController::class, 'portalStoreHour']);
 
 // --- Caja / arqueo ----------------------------------------------------
-$router->post('/cash/open', [CashController::class, 'open'], [$auth]);
+$router->post('/cash/open', [CashController::class, 'open'], [$auth, $cashOps]);
 $router->get('/cash/current', [CashController::class, 'current'], [$auth]);
-$router->post('/cash/movement', [CashController::class, 'movement'], [$auth]);
-$router->post('/cash/close', [CashController::class, 'close'], [$auth]);
+$router->post('/cash/movement', [CashController::class, 'movement'], [$auth, $cashOps]);
+$router->post('/cash/close', [CashController::class, 'close'], [$auth, $cashOps]);
 $router->get('/cash', [CashController::class, 'index'], [$auth, $manage]);
 $router->get('/cash/{id}', [CashController::class, 'show'], [$auth, $manage]);
 
@@ -262,15 +267,15 @@ $router->get('/public/{slug}/table/{id}', [PublicController::class, 'tableInfo']
 $router->post('/public/{slug}/table-order', [PublicController::class, 'createTableOrder']);
 
 // --- Facturación ------------------------------------------------------
-$router->get('/fiscal/issuers', [FiscalController::class, 'issuersIndex'], [$auth, $admin]);
+$router->get('/fiscal/issuers', [FiscalController::class, 'issuersIndex'], [$auth, $cashOps]);
 $router->post('/fiscal/issuers', [FiscalController::class, 'issuerStore'], [$auth, $admin]);
 $router->get('/fiscal/issuers/{id}', [FiscalController::class, 'issuerShow'], [$auth, $admin]);
 $router->put('/fiscal/issuers/{id}', [FiscalController::class, 'issuerUpdate'], [$auth, $admin]);
 $router->delete('/fiscal/issuers/{id}', [FiscalController::class, 'issuerDestroy'], [$auth, $admin]);
 $router->get('/fiscal/summary', [FiscalController::class, 'summary'], [$auth, $manage]);
 $router->get('/fiscal/invoices', [FiscalController::class, 'invoicesIndex'], [$auth, $manage]);
-$router->post('/fiscal/invoices', [FiscalController::class, 'invoiceStore'], [$auth, $manage]);
-$router->get('/fiscal/invoices/{id}', [FiscalController::class, 'invoiceShow'], [$auth, $manage]);
+$router->post('/fiscal/invoices', [FiscalController::class, 'invoiceStore'], [$auth, $cashOps]);
+$router->get('/fiscal/invoices/{id}', [FiscalController::class, 'invoiceShow'], [$auth, $cashOps]);
 $router->post('/fiscal/invoices/{id}/retry', [FiscalController::class, 'invoiceRetry'], [$auth, $manage]);
 
 // --- Salón: áreas y mesas ---------------------------------------------
@@ -291,6 +296,7 @@ $router->delete('/tables/{id}', [TableController::class, 'destroy'], [$auth, $ma
 $router->get('/table-sessions', [TableSessionController::class, 'index'], [$auth]);
 $router->post('/table-sessions', [TableSessionController::class, 'store'], [$auth]);
 $router->get('/table-sessions/{id}', [TableSessionController::class, 'show'], [$auth]);
+$router->put('/table-sessions/{id}', [TableSessionController::class, 'update'], [$auth]);
 $router->post('/table-sessions/{id}/rounds', [TableSessionController::class, 'addRound'], [$auth]);
 $router->post('/table-sessions/{id}/request-bill', [TableSessionController::class, 'requestBill'], [$auth]);
 $router->put('/table-sessions/{id}/tables', [TableSessionController::class, 'setTables'], [$auth]);

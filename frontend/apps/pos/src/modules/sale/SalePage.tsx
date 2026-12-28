@@ -1,132 +1,200 @@
-import { useEffect, useMemo, useState } from 'react';
-import { ApiError, formatARS, uuid, type PaymentSlice, type Product, type ProductVariant, type SaleInput } from '@pizzalog/shared';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ApiError,
+  formatARS,
+  uuid,
+  type Customer,
+  type FloorTable,
+  type PosOrderChannel,
+  type Product,
+  type SaleInput,
+} from '@pizzalog/shared';
+import { useApi, useAuth } from '@/lib/auth';
+import { useBusiness } from '@/lib/business';
 import { useOnline } from '@/lib/network';
+import { canAccessCash, canCheckout } from '@/lib/permissions';
+import {
+  resolveInitialChannel,
+  toUiChannel,
+  usePosConfig,
+  type UiOrderChannel,
+} from '@/lib/posConfig';
 import { useCurrentCashSession } from '@/modules/cash/hooks';
+import { ShiftSalesModal } from '@/modules/cash/ShiftSalesModal';
+import { useCreateOrder } from '@/modules/orders/hooks';
+import { LineEditorModal } from '@/modules/order/LineEditorModal';
+import { OrderComposer } from '@/modules/order/OrderComposer';
+import { partitionCatalog } from '@/modules/order/catalogUtils';
+import {
+  useAddRound,
+  useFloor,
+  useOpenSession,
+  useOpenSessions,
+} from '@/modules/salon/hooks';
+import {
+  dispatchComandas,
+  getPrinterSettings,
+  isNative,
+  openCashDrawer,
+  tryPrint,
+  type DispatchComandasInput,
+} from '@/print/printer';
+import { rasterizeLogoForEscPos } from '@/print/rasterLogo';
+import { saleTicket, type ReceiptConfigInput, type TicketLine } from '@/print/tickets';
+import { InvoiceModal } from '@/modules/fiscal/InvoiceModal';
 import { Cart } from './Cart';
-import { ProductGrid } from './ProductGrid';
-import { VariantPicker } from './VariantPicker';
-import { PriceKeypad } from './PriceKeypad';
+import { PaymentSheet, type PaymentConfirmPayload } from './PaymentSheet';
 import { SendToAccountSheet } from './SendToAccountSheet';
-import { HalfHalfModal } from './HalfHalfModal';
-import { config } from '@/lib/config';
-import { saleTicket, comandaTicket } from '@/print/tickets';
-import { dispatchComandas, getPrinterSettings, isNative, tryPrint } from '@/print/printer';
 import { useCatalog, useCheckout, type CartLine } from './hooks';
-import { CategoryIcon } from '@/assets/icons/CategoryIcon';
 
-type OrderChannel = 'here' | 'takeaway' | 'delivery';
-
-const CHANNELS: { value: OrderChannel; icon: string; label: string }[] = [
-  { value: 'here', icon: '/category-icons/channel-table.svg', label: 'Acá' },
-  { value: 'takeaway', icon: '/category-icons/channel-takeaway.svg', label: 'Llevar' },
-  { value: 'delivery', icon: '/category-icons/channel-delivery.svg', label: 'Delivery' },
-];
-
-const METHODS: { value: string; label: string }[] = [
-  { value: 'cash', label: 'Efectivo' },
-  { value: 'card', label: 'Tarjeta' },
-  { value: 'transfer', label: 'Transferencia' },
-  { value: 'other', label: 'Otro' },
-];
-
-function isFoodExtrasCategoryName(name: string): boolean {
-  if (!name) return false;
-  const n = name.trim().toLowerCase();
-  // Descartar explícitamente costos, recargos, envíos, comisiones, tarifas o propinas
-  if (/costo|recargo|comisi[oó]n|env[ií]o|flete|delivery|propina|tarifa|diferencia|inter[eé]s|tarjeta|financier/i.test(n)) {
-    return false;
-  }
-  return /^(🧀\s*)?(extras?|agregados?|toppings?)(\s+.*)?$/i.test(n);
-}
-
-function isOperationalFeeOrSurcharge(productName: string): boolean {
-  if (!productName) return false;
-  return /env[ií]o|flete|delivery|rappi|pedidosya|uber|comisi[oó]n|inter[eé]s|recargo|propina|descuento|tarjeta|\btc\b|ajuste|diferencia|costo/i.test(
-    productName.trim()
-  );
-}
+const CHANNEL_META: Record<
+  UiOrderChannel,
+  { posKey: PosOrderChannel; icon: string; emoji: string; label: string; subtitle: string }
+> = {
+  here: {
+    posKey: 'salon',
+    icon: '/category-icons/channel-table.svg',
+    emoji: '🍽️',
+    label: 'Salón',
+    subtitle: 'Mesa o barra · enviar comanda a cocina',
+  },
+  takeaway: {
+    posKey: 'takeaway',
+    icon: '/category-icons/channel-takeaway.svg',
+    emoji: '🛍️',
+    label: 'Take Away',
+    subtitle: 'Retiro por mostrador',
+  },
+  delivery: {
+    posKey: 'delivery',
+    icon: '/category-icons/channel-delivery.svg',
+    emoji: '🛵',
+    label: 'Delivery',
+    subtitle: 'Envío a domicilio con datos de entrega',
+  },
+};
 
 export function SalePage() {
+  const api = useApi();
   const catalog = useCatalog();
   const checkout = useCheckout();
+  const createOrderMut = useCreateOrder();
   const online = useOnline();
+  const { user } = useAuth();
+  const { business, businessName } = useBusiness();
+  const { config: posConfig, lastChannel, loaded: posConfigLoaded, rememberChannel } = usePosConfig();
   const cashQuery = useCurrentCashSession();
+  const floorQuery = useFloor();
+  const openSessionsQuery = useOpenSessions();
+  const openSessionMut = useOpenSession();
+  const addRoundMut = useAddRound();
+
   const isCashOpen = cashQuery.isLoading ? true : cashQuery.data !== null && cashQuery.data !== undefined;
+  const allowCheckout = canCheckout(user?.role, posConfig.waiter_can_checkout);
+  const allowShiftHistory = canAccessCash(user?.role);
 
   const allProducts = catalog.data?.products ?? [];
   const allCategories = catalog.data?.categories ?? [];
 
-  const extraCatIds = useMemo(() => {
-    const set = new Set<number>();
-    for (const c of allCategories) {
-      if (isFoodExtrasCategoryName(c.name)) set.add(c.id);
+  const { extraProducts, categories, products } = useMemo(
+    () => partitionCatalog(allProducts, allCategories, false),
+    [allProducts, allCategories],
+  );
+
+  // Canal de pedido (null solo si default_channel === 'ask_first' antes de elegir)
+  const initializedChannelRef = useRef(false);
+  const [channel, setChannel] = useState<UiOrderChannel | null>(null);
+
+  useEffect(() => {
+    if (!posConfigLoaded || initializedChannelRef.current) return;
+    initializedChannelRef.current = true;
+    setChannel(resolveInitialChannel(posConfig, lastChannel, online));
+  }, [posConfigLoaded, posConfig, lastChannel, online]);
+
+  // Si se corta internet estando en Salón, migrar a Take Away (o primer canal offline habilitado)
+  useEffect(() => {
+    if (!online && channel === 'here') {
+      const fallback = posConfig.enabled_channels.find((c) => c !== 'salon') ?? 'takeaway';
+      setChannel(toUiChannel(fallback));
     }
-    return set;
-  }, [allCategories]);
+  }, [online, channel, posConfig.enabled_channels]);
 
-  const extraProducts = useMemo(
-    () =>
-      allProducts.filter(
-        (p) =>
-          p.is_active === 1 &&
-          p.is_open_price !== 1 &&
-          !isOperationalFeeOrSurcharge(p.name) &&
-          ((p.category_id !== null && extraCatIds.has(p.category_id)) || (p as any).is_extra === 1)
-      ),
-    [allProducts, extraCatIds],
-  );
+  const enabledUiChannels = useMemo<UiOrderChannel[]>(() => {
+    const list = posConfig.enabled_channels.map(toUiChannel);
+    return list.length > 0 ? list : ['takeaway'];
+  }, [posConfig.enabled_channels]);
 
-  const categories = useMemo(
-    () => allCategories.filter((c) => !extraCatIds.has(c.id)),
-    [allCategories, extraCatIds],
-  );
+  function selectChannel(ch: UiOrderChannel) {
+    setChannel(ch);
+    void rememberChannel(ch);
+  }
 
-  const products = useMemo(
-    () => allProducts.filter((p) => p.category_id === null || !extraCatIds.has(p.category_id)),
-    [allProducts, extraCatIds],
-  );
+  // Contexto rápido por canal
+  const [selectedTableId, setSelectedTableId] = useState<number | null>(null);
+  const [takeawayCustomer, setTakeawayCustomer] = useState('');
+  const [deliveryName, setDeliveryName] = useState('');
+  const [deliveryPhone, setDeliveryPhone] = useState('');
+  const [deliveryAddress, setDeliveryAddress] = useState('');
+  const [deliveryNote, setDeliveryNote] = useState('');
+  const [deliveryFee, setDeliveryFee] = useState('');
+  const [deliveryFormOpen, setDeliveryFormOpen] = useState(true);
+  const [customerSuggestions, setCustomerSuggestions] = useState<Customer[]>([]);
 
-  const hasUncategorized = products.some((p) => p.category_id === null);
+  // Autocompletado de clientes por teléfono/nombre en Delivery
+  useEffect(() => {
+    if (channel !== 'delivery' || !online) {
+      setCustomerSuggestions([]);
+      return;
+    }
+    const q = (deliveryPhone.trim() || deliveryName.trim());
+    if (q.length < 3) {
+      setCustomerSuggestions([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void api.customers
+        .list(q)
+        .then((res) => setCustomerSuggestions((res.customers ?? []).slice(0, 4)))
+        .catch(() => setCustomerSuggestions([]));
+    }, 280);
+    return () => clearTimeout(timer);
+  }, [channel, online, deliveryPhone, deliveryName, api]);
 
-  const [activeTab, setActiveTab] = useState('');
-  const [channel, setChannel] = useState<OrderChannel>('takeaway');
-  const [toAccount, setToAccount] = useState(false);
+  // Carrito y modales
   const [cart, setCart] = useState<CartLine[]>([]);
-  const [variantFor, setVariantFor] = useState<Product | null>(null);
-  const [keypadFor, setKeypadFor] = useState<Product | null>(null);
-  const [showHalfHalf, setShowHalfHalf] = useState(false);
-  const [showExtraModal, setShowExtraModal] = useState(false);
-  const [extraTargetKey, setExtraTargetKey] = useState<string | null>(null);
   const [globalDiscount, setGlobalDiscount] = useState<number>(0);
+  const [editingLineKey, setEditingLineKey] = useState<string | null>(null);
+  const [toAccount, setToAccount] = useState(false);
   const [paying, setPaying] = useState(false);
-  const [payMode, setPayMode] = useState<'single' | 'split'>('single');
-  const [paymentRows, setPaymentRows] = useState<Array<{ amount: string; payment_method: string; label: string }>>([]);
   const [saving, setSaving] = useState(false);
-  const [result, setResult] = useState<{ kind: 'online' | 'queued' | 'round'; detail?: string; withoutCash?: boolean } | null>(null);
+  const [shiftSalesOpen, setShiftSalesOpen] = useState(false);
+  const [invoiceOpen, setInvoiceOpen] = useState(false);
+  const [result, setResult] = useState<{
+    kind: 'online' | 'queued' | 'round';
+    detail?: string;
+    saleNumber?: number;
+    saleId?: number;
+    total?: number;
+    discount?: number;
+    paymentMethod?: string;
+    channel?: string;
+    ticketLines?: TicketLine[];
+    changeAmount?: number;
+    withoutCash?: boolean;
+  } | null>(null);
   const [lastPrint, setLastPrint] = useState<string | null>(null);
+  const [lastComanda, setLastComanda] = useState<DispatchComandasInput | null>(null);
   const [printMsg, setPrintMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!online && channel === 'here') setChannel('takeaway');
-  }, [online, channel]);
-
-  useEffect(() => {
-    if (activeTab === '' && (categories.length > 0 || hasUncategorized)) {
-      const first = categories[0];
-      setActiveTab(first ? String(first.id) : 'otros');
-    }
-  }, [categories, hasUncategorized, activeTab]);
-
-  const activeCategoryName = activeTab === 'otros'
-    ? 'Sin categoría'
-    : categories.find((category) => String(category.id) === activeTab)?.name;
-
-  const visibleProducts = useMemo(() => {
-    if (activeTab === 'otros') return products.filter((p) => p.category_id === null);
-    if (activeTab === '') return [];
-    return products.filter((p) => p.category_id === Number(activeTab));
-  }, [products, activeTab]);
+  const flatTables = useMemo<FloorTable[]>(
+    () => (floorQuery.data ?? []).flatMap((a) => a.tables),
+    [floorQuery.data],
+  );
+  const selectedTable = useMemo(
+    () => flatTables.find((t) => t.id === selectedTableId) ?? null,
+    [flatTables, selectedTableId],
+  );
 
   const subtotal = useMemo(
     () => cart.reduce((sum, l) => sum + l.unitPrice * l.quantity, 0),
@@ -137,6 +205,21 @@ export function SalePage() {
     () => Math.max(0, subtotal - globalDiscount),
     [subtotal, globalDiscount],
   );
+
+  const editingLine = useMemo(
+    () => cart.find((l) => l.key === editingLineKey) ?? null,
+    [cart, editingLineKey],
+  );
+
+  function addLine(line: CartLine) {
+    setCart((prev) => {
+      const found = prev.find((l) => l.key === line.key);
+      if (found) {
+        return prev.map((l) => (l.key === line.key ? { ...l, quantity: l.quantity + 1 } : l));
+      }
+      return [...prev, line];
+    });
+  }
 
   function setLineDiscount(key: string, pct: number, fixedAmount?: number) {
     setCart((prev) =>
@@ -177,142 +260,10 @@ export function SalePage() {
     );
   }
 
-  function addLine(line: CartLine) {
-    setCart((prev) => {
-      const found = prev.find((l) => l.key === line.key);
-      if (found) {
-        return prev.map((l) => (l.key === line.key ? { ...l, quantity: l.quantity + 1 } : l));
-      }
-      return [...prev, line];
-    });
-  }
-
-  function canProductTakeExtras(p: Product): boolean {
-    if (extraProducts.length === 0) return false;
-    if (p.is_combo === 1) return false;
-    if (p.category_id !== null && extraCatIds.has(p.category_id)) return false;
-
-    const cat = allCategories.find((c) => c.id === p.category_id);
-    const catName = (cat?.name ?? '').toLowerCase();
-    const prodName = p.name.toLowerCase();
-
-    // 1. Si alguna categoría de extras tiene target_category_ids configurado explícitamente:
-    const extrasCategories = allCategories.filter((c) => isFoodExtrasCategoryName(c.name));
-    const explicitTargets = new Set<number>();
-    let hasExplicitTargets = false;
-    for (const ec of extrasCategories) {
-      const targets = (ec as any).target_category_ids;
-      if (targets) {
-        hasExplicitTargets = true;
-        const arr = Array.isArray(targets)
-          ? targets
-          : String(targets).split(',').map((x) => parseInt(x.trim(), 10)).filter(Boolean);
-        arr.forEach((id: number) => explicitTargets.add(id));
-      }
-    }
-
-    if (hasExplicitTargets && p.category_id !== null) {
-      return explicitTargets.has(p.category_id);
-    }
-
-    // 2. Si la categoría tiene configurado explícitamente allows_extras en el panel
-    if (cat && (cat as any).allows_extras === 1) return true;
-
-    // 3. Exclusiones evidentes
-    if (
-      catName.includes('cerve') ||
-      catName.includes('bebida') ||
-      catName.includes('gaseosa') ||
-      catName.includes('postre') ||
-      catName.includes('helad') ||
-      catName.includes('cafe') ||
-      prodName.includes('cerve') ||
-      prodName.includes('gaseosa') ||
-      prodName.includes('coca') ||
-      prodName.includes('postre')
-    ) {
-      return false;
-    }
-
-    // 4. Por defecto: Pizzas SIEMPRE admiten extras, al igual que entradas y sánguches
-    const n = `${catName} ${prodName}`;
-    return (
-      n.includes('pizza') ||
-      n.includes('entrada') ||
-      n.includes('sangu') ||
-      n.includes('sandw') ||
-      n.includes('burg') ||
-      n.includes('hamburg') ||
-      n.includes('lomito') ||
-      n.includes('calzone')
+  function setLineNote(key: string, note: string) {
+    setCart((prev) =>
+      prev.map((l) => (l.key === key ? { ...l, note: note || undefined } : l)),
     );
-  }
-
-  function add(product: Product, isLongPress = false) {
-    if (isLongPress) {
-      // Tap sostenido: abrir selector de opciones (variantes / extras)
-      setVariantFor(product);
-      return;
-    }
-    if (product.is_open_price === 1) {
-      setKeypadFor(product);
-      return;
-    }
-
-    const hasGeneralPrice = Boolean(product.price && Number(product.price) > 0);
-
-    // Artículos sin precio general (solo tienen precio en variantes, ej: cerveza, porciones de pizza porteña):
-    // El tap simple abre directamente el menú de variantes sin necesidad de tap sostenido
-    // y NUNCA agrega ningún artículo al carrito de forma automática
-    if (product.has_variants === 1 && !hasGeneralPrice) {
-      setVariantFor(product);
-      return;
-    }
-
-    // EN TODOS LOS DEMÁS CASOS: el tap simple agrega DIRECTO al carrito o a la cuenta
-    if (product.has_variants === 1) {
-      // Artículos con precio general que además tienen variantes (ej: pizza con queso común / queso vegano):
-      // agregar directamente con queso común (sin extras)
-      const variants = (product.variants ?? []).filter((v) => v.is_active === 1);
-      const defaultVariant =
-        variants.find((v) => !/vegan/i.test(v.label) && /com[uú]n|clasic|tradicional/i.test(v.label)) ??
-        variants.find((v) => !/vegan/i.test(v.label)) ??
-        variants[0];
-
-      if (defaultVariant) {
-        pickVariant(product, defaultVariant, []);
-        return;
-      }
-    }
-
-    addLine({
-      key: `p${product.id}`,
-      product,
-      quantity: 1,
-      unitPrice: Number(product.price) || 0,
-      label: product.name,
-    });
-  }
-
-  function pickVariant(product: Product, variant: ProductVariant | undefined, selectedExtras: Product[]) {
-    const extrasSum = selectedExtras.reduce((s, e) => s + (Number(e.price) || 0), 0);
-    const extrasKey = selectedExtras.map((e) => e.id).sort((a, b) => a - b).join(',');
-    const basePrice = Number(variant ? variant.price : product.price) || 0;
-    const baseLabel = variant ? `${product.name} — ${variant.label}` : product.name;
-    const label =
-      selectedExtras.length > 0
-        ? `${baseLabel} (+ ${selectedExtras.map((e) => e.name).join(', ')})`
-        : baseLabel;
-
-    addLine({
-      key: `p${product.id}-v${variant?.id ?? 0}-ex${extrasKey}`,
-      product,
-      ...(variant ? { variant } : {}),
-      quantity: 1,
-      unitPrice: basePrice + extrasSum,
-      label,
-    });
-    setVariantFor(null);
   }
 
   function attachExtraToLine(lineKey: string, extra: Product) {
@@ -327,83 +278,334 @@ export function SalePage() {
         };
       }),
     );
-    setShowExtraModal(false);
-    setExtraTargetKey(null);
-  }
-
-  function confirmOpenPrice(product: Product, amount: number) {
-    addLine({
-      key: `open-${uuid()}`,
-      product,
-      quantity: 1,
-      unitPrice: amount,
-      label: product.name,
-    });
-    setKeypadFor(null);
   }
 
   function inc(key: string) {
     setCart((p) => p.map((l) => (l.key === key ? { ...l, quantity: l.quantity + 1 } : l)));
   }
+
   function dec(key: string) {
     setCart((p) =>
       p.map((l) => (l.key === key ? { ...l, quantity: l.quantity - 1 } : l)).filter((l) => l.quantity > 0),
     );
   }
+
+  function removeLine(key: string) {
+    setCart((p) => p.filter((l) => l.key !== key));
+  }
+
   function clearCart() {
     setCart([]);
     setGlobalDiscount(0);
+    setTakeawayCustomer('');
+    setDeliveryName('');
+    setDeliveryPhone('');
+    setDeliveryAddress('');
+    setDeliveryNote('');
+    setDeliveryFee('');
+    setCustomerSuggestions([]);
+    setSelectedTableId(null);
   }
 
-  function initEqualSplit(n: number, targetTotal: number) {
-    const count = Math.max(2, n);
-    const baseShare = Math.floor(targetTotal / count);
-    const remainder = Math.round(targetTotal - baseShare * (count - 1));
-    setPaymentRows(
-      Array.from({ length: count }, (_, idx) => ({
-        amount: String(idx === count - 1 ? remainder : baseShare),
-        payment_method: idx === 0 ? 'cash' : 'transfer',
-        label: `Persona ${idx + 1}`,
-      })),
-    );
-  }
-
-  async function doCheckout(method: string, payments?: PaymentSlice[]) {
+  async function handleCreateDeliveryOrder() {
+    if (cart.length === 0) return;
     setSaving(true);
     setError(null);
+    const snapshotLines = [...cart];
+    const fee = Math.max(0, parseFloat(deliveryFee) || 0);
+    try {
+      const res = await createOrderMut.mutateAsync({
+        channel: 'delivery',
+        customer_name: deliveryName.trim() || null,
+        customer_phone: deliveryPhone.trim() || null,
+        address: deliveryAddress.trim() || null,
+        delivery_fee: fee,
+        notes: deliveryNote.trim() || null,
+        send_to_kitchen: true,
+        items: snapshotLines.map((l) => ({
+          product_id: l.product.id,
+          quantity: l.quantity,
+          unit_price: l.unitPrice,
+          notes: l.note,
+        })),
+      });
+
+      const ord = res.order;
+      const placeLabel = `DELIVERY #${ord.order_number ?? ord.id}`;
+      const accountName = [ord.customer_name, ord.address].filter(Boolean).join(' · ') || placeLabel;
+      const comandaInput: DispatchComandasInput = {
+        place: placeLabel,
+        account: accountName,
+        lines: snapshotLines.map((l) => ({
+          qty: l.quantity,
+          label: l.label,
+          note: l.note,
+          categoryId: l.product.category_id,
+          categoryName: categories.find((c) => c.id === l.product.category_id)?.name,
+        })),
+      };
+      setLastPrint(null);
+      setLastComanda(comandaInput);
+      setPrintMsg(null);
+      clearCart();
+      setResult({
+        kind: 'round',
+        detail: `${placeLabel}${ord.customer_name ? ` · ${ord.customer_name}` : ''} (en Bandeja de Pedidos)`,
+        withoutCash: !isCashOpen,
+      });
+      void getPrinterSettings().then((settings) => {
+        if (settings.autoComanda) {
+          void dispatchComandas(comandaInput).then((r) => {
+            if (r.error) setPrintMsg(r.error);
+          });
+        }
+      });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'No se pudo crear el pedido de delivery');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function buildOrderContextNote(): string | undefined {
+    if (channel === 'takeaway') {
+      const c = takeawayCustomer.trim();
+      return c ? `Retira: ${c}` : undefined;
+    }
+    if (channel === 'delivery') {
+      const parts = [
+        deliveryName.trim() ? `Cliente: ${deliveryName.trim()}` : '',
+        deliveryPhone.trim() ? `Tel: ${deliveryPhone.trim()}` : '',
+        deliveryAddress.trim() ? `Dir: ${deliveryAddress.trim()}` : '',
+        deliveryNote.trim() ? `Nota: ${deliveryNote.trim()}` : '',
+      ].filter(Boolean);
+      return parts.length > 0 ? parts.join(' · ') : undefined;
+    }
+    return undefined;
+  }
+
+  function buildCustomerInfo(): { name?: string; phone?: string; address?: string } | undefined {
+    if (channel === 'takeaway' && takeawayCustomer.trim()) {
+      return { name: takeawayCustomer.trim() };
+    }
+    if (
+      channel === 'delivery' &&
+      (deliveryName.trim() || deliveryPhone.trim() || deliveryAddress.trim())
+    ) {
+      return {
+        name: deliveryName.trim() || undefined,
+        phone: deliveryPhone.trim() || undefined,
+        address: deliveryAddress.trim() || undefined,
+      };
+    }
+    return undefined;
+  }
+
+  async function handleQuickSendToSelectedTable() {
+    if (!selectedTable || cart.length === 0) {
+      setToAccount(true);
+      return;
+    }
+    // Si es una barra o tiene varias cuentas abiertas, usar el sheet completo para elegir cuenta
+    const tableSessions = (openSessionsQuery.data ?? []).filter((s) =>
+      (s.table_ids ?? []).includes(selectedTable.id),
+    );
+    if (selectedTable.kind === 'bar' || tableSessions.length > 1 || globalDiscount > 0) {
+      setToAccount(true);
+      return;
+    }
+
+    setSaving(true);
+    setError(null);
+    const snapshotLines = [...cart];
+    try {
+      let targetSessionId: number;
+      const single = tableSessions[0];
+      if (single) {
+        targetSessionId = single.id;
+      } else {
+        const opened = await openSessionMut.mutateAsync({ tableIds: [selectedTable.id] });
+        targetSessionId = opened.session.id;
+      }
+      await addRoundMut.mutateAsync({
+        sessionId: targetSessionId,
+        items: snapshotLines.map((l) => ({
+          product_id: l.product.id,
+          qty: l.quantity,
+          ...(l.variant ? { variant_id: l.variant.id } : {}),
+          unit_price: l.unitPrice,
+          name: l.label,
+          ...(l.discountPct && l.discountPct > 0 ? { discount_pct: l.discountPct } : {}),
+          ...(l.note ? { note: l.note } : {}),
+        })),
+      });
+
+      const placeLabel = `Mesa ${selectedTable.label}`;
+      const accountName = single?.label || placeLabel;
+      const comandaInput: DispatchComandasInput = {
+        place: placeLabel,
+        account: accountName,
+        lines: snapshotLines.map((l) => ({
+          qty: l.quantity,
+          label: l.label,
+          note: l.note,
+          categoryId: l.product.category_id,
+          categoryName: categories.find((c) => c.id === l.product.category_id)?.name,
+        })),
+      };
+      setLastPrint(null);
+      setLastComanda(comandaInput);
+      setPrintMsg(null);
+      clearCart();
+      setResult({ kind: 'round', detail: accountName, withoutCash: !isCashOpen });
+      void getPrinterSettings().then((settings) => {
+        if (settings.autoComanda) {
+          void dispatchComandas(comandaInput).then((res) => {
+            if (res.error) setPrintMsg(res.error);
+          });
+        }
+      });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'No se pudo enviar la comanda a la mesa');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function doCheckout(payloadData: PaymentConfirmPayload) {
+    setSaving(true);
+    setError(null);
+    const snapshotLines = [...cart];
+    const snapshotDiscount = globalDiscount;
+    const surcharge = payloadData.surchargeAmount ?? 0;
+    const snapshotTotal = payloadData.finalTotal;
+    const activeChannel: UiOrderChannel = channel ?? 'takeaway';
+    const saleChannel =
+      activeChannel === 'delivery'
+        ? 'delivery'
+        : activeChannel === 'here'
+          ? 'dine_in'
+          : 'takeaway';
+    const contextNote = buildOrderContextNote();
+    const customerInfo = buildCustomerInfo();
+
     const input: SaleInput = {
       client_uuid: uuid(),
-      items: cart.map((l) => ({
+      items: snapshotLines.map((l) => ({
         product_id: l.product.id,
         variant_id: l.variant?.id,
         product_name: l.label,
         unit_price: l.unitPrice,
         quantity: l.quantity,
+        ...(l.note ? { note: l.note } : {}),
+        ...(l.comboSelections && l.comboSelections.length > 0
+          ? { combo_selections: l.comboSelections }
+          : {}),
       })),
-      payment_method: method,
-      ...(payments && payments.length > 1 ? { payments } : {}),
-      discount: globalDiscount > 0 ? globalDiscount : undefined,
-      channel: channel === 'delivery' ? 'delivery' : channel === 'here' ? 'salon' : 'takeaway',
+      payment_method: payloadData.payment_method,
+      ...(payloadData.payments && payloadData.payments.length > 1
+        ? { payments: payloadData.payments }
+        : {}),
+      discount: snapshotDiscount > 0 ? snapshotDiscount : undefined,
+      surcharge: surcharge > 0 ? surcharge : undefined,
+      channel: saleChannel,
+      cash_session_id: cashQuery.data?.status === 'open' ? cashQuery.data.id : null,
+      client_created_at: new Date().toISOString(),
+      ...(contextNote ? { note: contextNote } : {}),
     };
+
     try {
-      const outcome = await checkout(input);
+      const { outcome, saleId, saleNumber } = await checkout(input);
       const settings = await getPrinterSettings();
-      const payload = saleTicket({
-        businessName: config.businessName,
-        lines: cart.map((l) => ({ qty: l.quantity, label: l.label, unitPrice: l.unitPrice })),
-        total,
-        discount: globalDiscount,
-        paymentMethod: method,
-        channel: input.channel ?? 'takeaway',
+      const rc: ReceiptConfigInput | undefined =
+        settings.receiptConfig ?? business?.receipt_config ?? undefined;
+      const shouldShowLogo = rc?.showLogo ?? rc?.show_logo ?? true;
+      const logoRasterBytes =
+        shouldShowLogo && business?.logo_url
+          ? await rasterizeLogoForEscPos(business.logo_url, settings.width === 48 ? 384 : 224)
+          : null;
+      const shouldKickDrawer =
+        Boolean(settings.openDrawerOnCash) && payloadData.payment_method === 'cash';
+
+      const ticketLines: TicketLine[] = snapshotLines.map((l) => ({
+        qty: l.quantity,
+        label: l.label,
+        unitPrice: l.unitPrice,
+        note: l.note,
+      }));
+
+      const ticketPayload = saleTicket({
+        businessName,
+        lines: ticketLines,
+        total: snapshotTotal,
+        discount: snapshotDiscount,
+        surcharge: surcharge > 0 ? surcharge : undefined,
+        cashReceived: payloadData.cashReceived,
+        changeAmount: payloadData.changeAmount,
+        openDrawer: shouldKickDrawer && settings.autoTicket,
+        logoRasterBytes,
+        paymentMethod: payloadData.payment_method,
+        channel: saleChannel,
         width: settings.width,
-        receiptConfig: settings.receiptConfig,
+        receiptConfig: rc,
+        customer: customerInfo,
       });
-      setLastPrint(payload);
+
+      const placeBase =
+        saleChannel === 'delivery'
+          ? 'DELIVERY'
+          : saleChannel === 'dine_in'
+            ? 'SALON'
+            : 'PARA LLEVAR';
+      const comandaInput: DispatchComandasInput = {
+        place: saleNumber ? `${placeBase} #${saleNumber}` : placeBase,
+        account: contextNote,
+        lines: snapshotLines.map((l) => ({
+          qty: l.quantity,
+          label: l.label,
+          note: l.note,
+          categoryId: l.product.category_id,
+          categoryName: categories.find((c) => c.id === l.product.category_id)?.name,
+        })),
+      };
+
+      setLastPrint(ticketPayload);
+      setLastComanda(comandaInput);
       setPrintMsg(null);
-      if (settings.autoTicket && isNative()) {
-        void tryPrint(payload).then((err) => setPrintMsg(err));
+
+      // La cola FIFO en printer.ts serializa todo automáticamente sin colisiones
+      const shouldPrintComanda = settings.autoComanda && snapshotLines.length > 0;
+      const shouldPrintTicket = settings.autoTicket && isNative();
+      if (shouldPrintComanda || shouldPrintTicket || shouldKickDrawer) {
+        void (async () => {
+          const msgs: string[] = [];
+          if (shouldPrintComanda) {
+            const res = await dispatchComandas(comandaInput);
+            if (res.error) msgs.push(`Comanda: ${res.error}`);
+          }
+          if (shouldPrintTicket) {
+            const err = await tryPrint(ticketPayload);
+            if (err) msgs.push(`Ticket: ${err}`);
+          } else if (shouldKickDrawer && isNative()) {
+            const err = await openCashDrawer();
+            if (err) msgs.push(`Cajón: ${err}`);
+          }
+          if (msgs.length > 0) setPrintMsg(msgs.join(' · '));
+        })();
       }
-      setResult({ kind: outcome, withoutCash: !isCashOpen });
+
+      setResult({
+        kind: outcome,
+        saleId,
+        saleNumber,
+        total: snapshotTotal,
+        discount: snapshotDiscount,
+        paymentMethod: payloadData.payment_method,
+        channel: saleChannel,
+        ticketLines,
+        changeAmount: payloadData.changeAmount,
+        withoutCash: !isCashOpen,
+      });
       clearCart();
       setPaying(false);
     } catch (err) {
@@ -413,89 +615,358 @@ export function SalePage() {
     }
   }
 
-  if (catalog.isLoading) return <div className="boot">Cargando catálogo…</div>;
+  if (catalog.isLoading || !posConfigLoaded) {
+    return <div className="boot">Cargando catálogo…</div>;
+  }
   if (catalog.isError && products.length === 0) {
     return <div className="boot">No hay catálogo disponible todavía.</div>;
   }
 
+  // Modo "Preguntar antes de cada pedido" (default_channel === 'ask_first')
+  if (channel === null) {
+    return (
+      <div style={{ maxWidth: 680, margin: '24px auto', padding: '0 16px' }}>
+        <div className="retro-page-heading" style={{ justifyContent: 'center', marginBottom: 8 }}>
+          <img src="/category-icons/porcion-pizza.svg" alt="" className="retro-page-heading__icon" />
+          <h1>¿Cómo entra este pedido?</h1>
+        </div>
+        <p className="muted-text" style={{ textAlign: 'center', marginTop: 0, marginBottom: 20 }}>
+          Elegí el canal para arrancar. Podés cambiarlo en cualquier momento desde la barra superior.
+        </p>
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+            gap: 12,
+          }}
+        >
+          {enabledUiChannels.map((ch) => {
+            const meta = CHANNEL_META[ch];
+            const disabled = ch === 'here' && !online;
+            return (
+              <button
+                key={ch}
+                type="button"
+                disabled={disabled}
+                onClick={() => selectChannel(ch)}
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  textAlign: 'center',
+                  gap: 8,
+                  padding: '22px 16px',
+                  borderRadius: 16,
+                  border: '1px solid var(--line)',
+                  background: 'var(--surface)',
+                  color: 'var(--text)',
+                  cursor: disabled ? 'not-allowed' : 'pointer',
+                  opacity: disabled ? 0.45 : 1,
+                }}
+              >
+                <img src={meta.icon} alt="" style={{ width: 44, height: 44 }} />
+                <strong style={{ fontSize: 18 }}>{meta.label}</strong>
+                <span style={{ fontSize: 12, color: 'var(--muted)' }}>
+                  {disabled ? 'Requiere conexión' : meta.subtitle}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+
+  // Configurar etiquetas y acción principal según canal y PosConfig
+  const isSalon = channel === 'here';
+  const isDelivery = channel === 'delivery';
+  const deferPrimary =
+    isSalon || (posConfig.default_payment_flow === 'defer_to_account' && online);
+
+  const deferLabel = isSalon
+    ? selectedTable
+      ? `🔥 Enviar a Mesa ${selectedTable.label}`
+      : '🔥 Enviar comanda'
+    : isDelivery
+      ? '🛵 Marchar sin cobrar'
+      : '🛍️ Marchar sin cobrar';
+
+  const checkoutLabel = isSalon
+    ? 'Cobrar directo'
+    : isDelivery
+      ? '💵 Cobrar Delivery'
+      : '💵 Cobrar y marchar';
+
+  const initialAccountCustomer =
+    channel === 'takeaway'
+      ? takeawayCustomer.trim()
+      : channel === 'delivery'
+        ? [deliveryName.trim(), deliveryAddress.trim()].filter(Boolean).join(' - ')
+        : '';
+
+  const initialAccountNote =
+    channel === 'delivery'
+      ? [deliveryPhone.trim() ? `Tel: ${deliveryPhone.trim()}` : '', deliveryNote.trim()]
+          .filter(Boolean)
+          .join(' · ')
+      : '';
+
   return (
     <div className="sale">
       <div className="sale__main">
-        <div className="retro-page-heading">
-          <img src="/category-icons/porcion-pizza.svg" alt="" className="retro-page-heading__icon" />
-          <h1>Venta Mostrador</h1>
-        </div>
-        <div className="channel-bar">
-          {CHANNELS.map((c) => (
-            <button
-              key={c.value}
-              className={`channel-btn${channel === c.value ? ' channel-btn--active' : ''}`}
-              disabled={c.value === 'here' && !online}
-              onClick={() => setChannel(c.value)}
-            >
-              <span className="channel-btn__icon" aria-hidden="true">
-                <img src={c.icon} alt="" />
-              </span>
-              {c.label}
-            </button>
-          ))}
-        </div>
-
-        <div className="cat-tabs">
-          {categories.map((c) => (
-            <button
-              key={c.id}
-              className={`cat-tab${activeTab === String(c.id) ? ' cat-tab--active' : ''}`}
-              onClick={() => setActiveTab(String(c.id))}
-            >
-              <CategoryIcon name={c.name} size={28} className="category-icon" />
-              <span className="cat-tab__label">{c.name}</span>
-            </button>
-          ))}
-          {hasUncategorized && (
-            <button
-              className={`cat-tab${activeTab === 'otros' ? ' cat-tab--active' : ''}`}
-              onClick={() => setActiveTab('otros')}
-            >
-              <CategoryIcon name="Sin categoría" size={28} className="category-icon" />
-              <span className="cat-tab__label">Otros</span>
-            </button>
-          )}
-          <button
-            type="button"
-            className="cat-tab"
-            style={{ background: 'var(--c-accent, #e63946)', color: '#fff', fontWeight: 700 }}
-            onClick={() => setShowHalfHalf(true)}
-          >
-            <span className="cat-tab__glyph" aria-hidden="true">½</span>
-            <span className="cat-tab__label">Mitad y Mitad</span>
-          </button>
-          {extraProducts.length > 0 && (
+        <div
+          className="retro-page-heading"
+          style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <img src="/category-icons/porcion-pizza.svg" alt="" className="retro-page-heading__icon" />
+            <h1>Nuevo Pedido</h1>
+          </div>
+          {allowShiftHistory && (
             <button
               type="button"
-              className="cat-tab"
-              disabled={cart.length === 0}
+              className="t-btn"
               style={{
-                background: 'rgba(253, 183, 64, 0.16)',
-                color: 'var(--ocre, #fdb740)',
-                borderColor: 'var(--ocre, #fdb740)',
+                minHeight: 34,
+                padding: '4px 10px',
+                fontSize: 12,
                 fontWeight: 700,
-                opacity: cart.length === 0 ? 0.5 : 1,
+                background: 'var(--surface-2)',
+                border: '1px solid var(--line)',
+                color: 'var(--text)',
+                whiteSpace: 'nowrap',
               }}
-              onClick={() => {
-                setExtraTargetKey(cart[cart.length - 1]?.key ?? null);
-                setShowExtraModal(true);
-              }}
-              title="Agregar un extra a una pizza del pedido"
+              onClick={() => setShiftSalesOpen(true)}
             >
-              <span className="cat-tab__glyph" aria-hidden="true">+</span>
-            <span className="cat-tab__label">Extra a pizza</span>
+              🧾 Ventas del turno
             </button>
           )}
         </div>
-        <div className="sale__products">
-          <ProductGrid products={visibleProducts} onAdd={add} categoryName={activeCategoryName} />
+
+        {/* Selector de canal */}
+        <div className="channel-bar">
+          {enabledUiChannels.map((ch) => {
+            const meta = CHANNEL_META[ch];
+            return (
+              <button
+                key={ch}
+                type="button"
+                className={`channel-btn${channel === ch ? ' channel-btn--active' : ''}`}
+                disabled={ch === 'here' && !online}
+                onClick={() => selectChannel(ch)}
+              >
+                <span className="channel-btn__icon" aria-hidden="true">
+                  <img src={meta.icon} alt="" />
+                </span>
+                {meta.label}
+              </button>
+            );
+          })}
         </div>
+
+        {/* Barra contextual por canal */}
+        {isSalon && online && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              padding: '6px 10px',
+              marginBottom: 8,
+              borderRadius: 10,
+              background: 'var(--surface-2)',
+              border: '1px solid var(--line)',
+              flexWrap: 'wrap',
+            }}
+          >
+            <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--muted)' }}>
+              📍 Mesa destino:
+            </span>
+            <select
+              className="t-input"
+              style={{ flex: 1, minHeight: 34, fontSize: 13, minWidth: 160 }}
+              value={selectedTableId ?? ''}
+              onChange={(e) =>
+                setSelectedTableId(e.target.value ? Number(e.target.value) : null)
+              }
+            >
+              <option value="">Elegir mesa o barra al enviar…</option>
+              {(floorQuery.data ?? []).map((area) => (
+                <optgroup key={area.id} label={area.name}>
+                  {area.tables.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.kind === 'bar' ? t.label : `Mesa ${t.label}`}
+                      {t.status === 'occupied' ? ' (Ocupada)' : t.kind === 'bar' ? ' (Barra)' : ' (Libre)'}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+            {selectedTableId && (
+              <button
+                type="button"
+                className="t-btn"
+                style={{ minHeight: 32, padding: '2px 8px', fontSize: 12 }}
+                onClick={() => setSelectedTableId(null)}
+              >
+                ✕
+              </button>
+            )}
+          </div>
+        )}
+
+        {channel === 'takeaway' && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              marginBottom: 8,
+            }}
+          >
+            <input
+              type="text"
+              className="t-input"
+              style={{ minHeight: 36, fontSize: 13 }}
+              placeholder="🛍️ Cliente / retiro (opcional, ej: María · retira 21:30)"
+              value={takeawayCustomer}
+              onChange={(e) => setTakeawayCustomer(e.target.value)}
+            />
+          </div>
+        )}
+
+        {isDelivery && (
+          <div
+            style={{
+              padding: '8px 10px',
+              marginBottom: 8,
+              borderRadius: 10,
+              background: 'var(--surface-2)',
+              border: '1px solid var(--line)',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                marginBottom: deliveryFormOpen ? 6 : 0,
+              }}
+            >
+              <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--ocre)' }}>
+                🛵 Datos de entrega{' '}
+                {!deliveryFormOpen && (deliveryName || deliveryAddress)
+                  ? `— ${[deliveryName, deliveryAddress].filter(Boolean).join(' · ')}`
+                  : ''}
+              </span>
+              <button
+                type="button"
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  color: 'var(--muted)',
+                  fontSize: 12,
+                  cursor: 'pointer',
+                  textDecoration: 'underline',
+                }}
+                onClick={() => setDeliveryFormOpen((v) => !v)}
+              >
+                {deliveryFormOpen ? 'Ocultar' : 'Editar datos'}
+              </button>
+            </div>
+            {deliveryFormOpen && (
+              <>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                  <input
+                    type="tel"
+                    className="t-input"
+                    style={{ minHeight: 34, fontSize: 13 }}
+                    placeholder="Teléfono / WhatsApp (busca cliente)"
+                    value={deliveryPhone}
+                    onChange={(e) => setDeliveryPhone(e.target.value)}
+                  />
+                  <input
+                    type="text"
+                    className="t-input"
+                    style={{ minHeight: 34, fontSize: 13 }}
+                    placeholder="Nombre del cliente"
+                    value={deliveryName}
+                    onChange={(e) => setDeliveryName(e.target.value)}
+                  />
+                  <input
+                    type="text"
+                    className="t-input"
+                    style={{ minHeight: 34, fontSize: 13 }}
+                    placeholder="Dirección de entrega"
+                    value={deliveryAddress}
+                    onChange={(e) => setDeliveryAddress(e.target.value)}
+                  />
+                  <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 0.8fr', gap: 6 }}>
+                    <input
+                      type="text"
+                      className="t-input"
+                      style={{ minHeight: 34, fontSize: 13 }}
+                      placeholder="Timbre / Piso / Nota"
+                      value={deliveryNote}
+                      onChange={(e) => setDeliveryNote(e.target.value)}
+                    />
+                    <input
+                      type="number"
+                      min="0"
+                      className="t-input"
+                      style={{ minHeight: 34, fontSize: 13 }}
+                      placeholder="Envío $"
+                      value={deliveryFee}
+                      onChange={(e) => setDeliveryFee(e.target.value)}
+                    />
+                  </div>
+                </div>
+                {customerSuggestions.length > 0 && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                    {customerSuggestions.map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => {
+                          setDeliveryName(c.name || '');
+                          setDeliveryPhone(c.phone || '');
+                          setDeliveryAddress(c.address || '');
+                          if (c.notes) setDeliveryNote(c.notes);
+                          setCustomerSuggestions([]);
+                        }}
+                        style={{
+                          padding: '4px 8px',
+                          borderRadius: 999,
+                          border: '1px solid var(--ocre)',
+                          background: 'rgba(253, 183, 64, 0.14)',
+                          color: 'var(--ocre)',
+                          fontSize: 11,
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        👤 {c.name}
+                        {c.address ? ` · ${c.address}` : ''}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {error && <p className="t-error">{error}</p>}
+
+        {/* Motor unificado de catálogo */}
+        <OrderComposer
+          allProducts={allProducts}
+          allCategories={allCategories}
+          lines={cart}
+          salonOnly={isSalon}
+          onAddLine={addLine}
+          onAttachExtra={attachExtraToLine}
+        />
       </div>
 
       <Cart
@@ -507,80 +978,45 @@ export function SalePage() {
         onDec={dec}
         onSetLineDiscount={setLineDiscount}
         onSetGlobalDiscount={setGlobalDiscount}
-        onAddExtra={
-          extraProducts.length > 0
-            ? (lineKey) => {
-                setExtraTargetKey(lineKey);
-                setShowExtraModal(true);
+        onEditLine={(key) => setEditingLineKey(key)}
+        onClear={clearCart}
+        checkoutLabel={checkoutLabel}
+        showCheckout={allowCheckout || !online}
+        onCheckout={() => {
+          setError(null);
+          setPaying(true);
+        }}
+        deferLabel={isDelivery ? '🛵 Enviar a Pedidos' : deferLabel}
+        onDefer={
+          online
+            ? () => {
+                if (isSalon && selectedTable) {
+                  void handleQuickSendToSelectedTable();
+                } else if (isDelivery) {
+                  void handleCreateDeliveryOrder();
+                } else {
+                  setToAccount(true);
+                }
               }
             : undefined
         }
-        onClear={clearCart}
-        checkoutLabel="Cobrar"
-        onCheckout={() => {
-          setPayMode('single');
-          setPaying(true);
-        }}
-        deferLabel="A la cuenta"
-        onDefer={online ? () => setToAccount(true) : undefined}
-        primaryAction={channel === 'here' ? 'defer' : 'checkout'}
+        primaryAction={deferPrimary ? 'defer' : 'checkout'}
       />
 
-      {variantFor && (
-        <VariantPicker
-          product={variantFor}
-          extras={canProductTakeExtras(variantFor) ? extraProducts : []}
-          onPick={(v, selectedExtras) => pickVariant(variantFor, v, selectedExtras)}
-          onClose={() => setVariantFor(null)}
+      {editingLine && (
+        <LineEditorModal
+          line={editingLine}
+          quickNotes={posConfig.quick_notes}
+          extraProducts={extraProducts}
+          allowDiscount
+          onSaveNote={setLineNote}
+          onAttachExtra={attachExtraToLine}
+          onSetDiscount={setLineDiscount}
+          onInc={inc}
+          onDec={dec}
+          onRemove={removeLine}
+          onClose={() => setEditingLineKey(null)}
         />
-      )}
-
-      {showExtraModal && (
-        <div className="overlay" onClick={() => setShowExtraModal(false)}>
-          <div className="sheet sheet--tall" onClick={(e) => e.stopPropagation()}>
-            <h2 className="sheet__title">🧀 Agregar Extra a Pizza</h2>
-            {cart.length > 1 ? (
-              <div style={{ marginBottom: 10 }}>
-                <label className="muted-text" style={{ display: 'block', marginBottom: 4 }}>
-                  Elegí a qué pizza sumarle el extra:
-                </label>
-                <select
-                  className="t-input"
-                  value={extraTargetKey ?? cart[cart.length - 1]?.key ?? ''}
-                  onChange={(e) => setExtraTargetKey(e.target.value)}
-                >
-                  {cart.map((l) => (
-                    <option key={l.key} value={l.key}>
-                      {l.label} ({formatARS(l.unitPrice)})
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ) : (
-              <p className="muted-text" style={{ marginTop: 0 }}>
-                Se sumará a: <strong>{cart[cart.length - 1]?.label ?? ''}</strong>
-              </p>
-            )}
-            <div className="variant-pick-grid">
-              {extraProducts.map((ex) => (
-                <button
-                  key={ex.id}
-                  className="variant-pick"
-                  onClick={() => {
-                    const target = extraTargetKey ?? cart[cart.length - 1]?.key;
-                    if (target) attachExtraToLine(target, ex);
-                  }}
-                >
-                  <span className="variant-pick__label">+ {ex.name}</span>
-                  <span className="variant-pick__price">+{formatARS(Number(ex.price) || 0)}</span>
-                </button>
-              ))}
-            </div>
-            <button className="sheet__cancel" onClick={() => setShowExtraModal(false)}>
-              Cancelar
-            </button>
-          </div>
-        </div>
       )}
 
       {toAccount && (
@@ -588,346 +1024,165 @@ export function SalePage() {
           lines={cart}
           channel={channel}
           isCashOpen={isCashOpen}
+          globalDiscount={globalDiscount}
+          initialCustomerName={initialAccountCustomer}
+          initialNote={initialAccountNote}
           onDone={(accountName, placeLabel) => {
+            const snapshotLines = [...cart];
+            const comandaInput: DispatchComandasInput = {
+              place: placeLabel,
+              account: accountName,
+              lines: snapshotLines.map((l) => ({
+                qty: l.quantity,
+                label: l.label,
+                note: l.note,
+                categoryId: l.product.category_id,
+                categoryName: categories.find((c) => c.id === l.product.category_id)?.name,
+              })),
+            };
             setToAccount(false);
+            setLastPrint(null);
+            setLastComanda(comandaInput);
+            setPrintMsg(null);
+            clearCart();
+            setResult({ kind: 'round', detail: accountName, withoutCash: !isCashOpen });
             void getPrinterSettings().then((settings) => {
               if (settings.autoComanda) {
-                void dispatchComandas({
-                  place: placeLabel,
-                  account: accountName,
-                  lines: cart.map((l) => ({
-                    qty: l.quantity,
-                    label: l.label,
-                    categoryId: l.product.category_id,
-                    categoryName: categories.find((c) => c.id === l.product.category_id)?.name,
-                  })),
-                }).then((res) => {
+                void dispatchComandas(comandaInput).then((res) => {
                   if (res.error) setPrintMsg(res.error);
                 });
               }
-              clearCart();
-              setResult({ kind: 'round', detail: accountName, withoutCash: !isCashOpen });
             });
           }}
           onClose={() => setToAccount(false)}
         />
       )}
 
-      {keypadFor && (
-        <PriceKeypad
-          product={keypadFor}
-          onConfirm={(amount) => confirmOpenPrice(keypadFor, amount)}
-          onClose={() => setKeypadFor(null)}
-        />
-      )}
-
-      {showHalfHalf && (
-        <HalfHalfModal
-          products={products}
-          onAdd={({ product, secondProduct, unitPrice, label }) => {
-            addLine({
-              key: `half-${product.id}-${secondProduct.id}-${uuid()}`,
-              product,
-              quantity: 1,
-              unitPrice,
-              label,
-            });
-          }}
-          onClose={() => setShowHalfHalf(false)}
-        />
-      )}
-
       {paying && (
-        <div className="overlay" onClick={() => !saving && setPaying(false)}>
-          <div className="sheet" onClick={(e) => e.stopPropagation()}>
-            <h2 className="sheet__title">¿Cómo paga?</h2>
-            <p className="sheet__total">
-              Total a cobrar: <strong>{total.toLocaleString('es-AR')}</strong>
-            </p>
-            {!isCashOpen && (
-              <div
-                style={{
-                  background: 'rgba(253, 183, 64, 0.14)',
-                  border: '1px solid var(--ocre)',
-                  color: 'var(--ocre)',
-                  padding: '8px 10px',
-                  borderRadius: '8px',
-                  fontSize: '12px',
-                  fontWeight: 600,
-                  marginBottom: '10px',
-                }}
-              >
-                ⚠️ Atención: La caja está cerrada. Esta venta se registrará igualmente bajo «Ventas sin caja abierta».
-              </div>
-            )}
-            {!online && (
-              <p className="sheet__offline">Sin conexión: la venta se guardará y se enviará al volver.</p>
-            )}
-            {error && <p className="t-error">{error}</p>}
+        <PaymentSheet
+          title={`Cobrar ${CHANNEL_META[channel].label}`}
+          baseTotal={total}
+          subtotal={subtotal}
+          discount={globalDiscount}
+          isCashOpen={isCashOpen}
+          online={online}
+          saving={saving}
+          error={error}
+          onConfirm={doCheckout}
+          onClose={() => !saving && setPaying(false)}
+        />
+      )}
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '12px' }}>
-              <button
-                type="button"
-                className="t-btn"
-                style={{
-                  minHeight: '36px',
-                  fontSize: '12px',
-                  fontWeight: 700,
-                  background: payMode === 'single' ? 'var(--ocre)' : 'var(--surface-2)',
-                  color: payMode === 'single' ? '#111' : 'var(--cream)',
-                  border: '1px solid var(--line)',
-                }}
-                onClick={() => setPayMode('single')}
-              >
-                💳 Pago único
-              </button>
-              <button
-                type="button"
-                className="t-btn"
-                style={{
-                  minHeight: '36px',
-                  fontSize: '12px',
-                  fontWeight: 700,
-                  background: payMode === 'split' ? 'var(--ocre)' : 'var(--surface-2)',
-                  color: payMode === 'split' ? '#111' : 'var(--cream)',
-                  border: '1px solid var(--line)',
-                }}
-                onClick={() => {
-                  setPayMode('split');
-                  if (paymentRows.length === 0) {
-                    initEqualSplit(2, total);
-                  }
-                }}
-              >
-                👥 Dividir / Varios pagos
-              </button>
-            </div>
-
-            {payMode === 'single' ? (
-              <div className="method-grid">
-                {METHODS.map((m) => (
-                  <button
-                    key={m.value}
-                    className="t-btn method-btn"
-                    disabled={saving}
-                    onClick={() => void doCheckout(m.value)}
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-            ) : (
-              <div style={{ marginBottom: '12px' }}>
-                <div style={{ display: 'flex', gap: '6px', marginBottom: '10px', flexWrap: 'wrap' }}>
-                  {[2, 3, 4].map((n) => (
-                    <button
-                      key={n}
-                      type="button"
-                      className="t-btn"
-                      style={{
-                        flex: 1,
-                        minHeight: '34px',
-                        fontSize: '12px',
-                        background: 'var(--surface-2)',
-                        border: '1px solid var(--line)',
-                        color: 'var(--ocre)',
-                        fontWeight: 700,
-                      }}
-                      onClick={() => initEqualSplit(n, total)}
-                    >
-                      ÷ {n} ({formatARS(Math.round(total / n))})
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    className="t-btn"
-                    style={{
-                      minHeight: '34px',
-                      fontSize: '12px',
-                      background: 'var(--surface-2)',
-                      border: '1px solid var(--line)',
-                      color: 'var(--cream)',
-                      padding: '0 10px',
-                    }}
-                    onClick={() => {
-                      const currentSum = paymentRows.reduce((s, r) => s + (parseFloat(r.amount) || 0), 0);
-                      const rem = Math.max(0, Math.round(total - currentSum));
-                      setPaymentRows((prev) => [
-                        ...prev,
-                        { amount: String(rem), payment_method: 'cash', label: `Persona ${prev.length + 1}` },
-                      ]);
-                    }}
-                  >
-                    + Pago
-                  </button>
-                </div>
-
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '28vh', overflowY: 'auto', marginBottom: '10px' }}>
-                  {paymentRows.map((row, idx) => (
-                    <div
-                      key={idx}
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: '90px 1fr 125px auto',
-                        gap: '6px',
-                        alignItems: 'center',
-                        background: 'var(--surface-2)',
-                        padding: '6px 8px',
-                        borderRadius: '8px',
-                        border: '1px solid var(--line)',
-                      }}
-                    >
-                      <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--cream)' }}>{row.label}</span>
-                      <input
-                        type="number"
-                        min="0"
-                        className="t-input"
-                        style={{ minHeight: '34px', fontSize: '14px', padding: '4px 8px' }}
-                        value={row.amount}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setPaymentRows((prev) => {
-                            const next = prev.map((r, i) => (i === idx ? { ...r, amount: val } : r));
-                            if (next.length === 2 && idx === 0) {
-                              const num = parseFloat(val) || 0;
-                              next[1] = { ...next[1]!, amount: String(Math.max(0, Math.round(total - num))) };
-                            }
-                            return next;
-                          });
-                        }}
-                      />
-                      <select
-                        className="t-input"
-                        style={{ minHeight: '34px', fontSize: '12px', padding: '4px 6px' }}
-                        value={row.payment_method}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setPaymentRows((prev) =>
-                            prev.map((r, i) => (i === idx ? { ...r, payment_method: val } : r)),
-                          );
-                        }}
-                      >
-                        {METHODS.map((m) => (
-                          <option key={m.value} value={m.value}>
-                            {m.label}
-                          </option>
-                        ))}
-                      </select>
-                      {paymentRows.length > 2 && (
-                        <button
-                          type="button"
-                          style={{ background: 'none', border: 'none', color: 'var(--muted)', cursor: 'pointer', fontSize: '15px' }}
-                          onClick={() => setPaymentRows((prev) => prev.filter((_, i) => i !== idx))}
-                        >
-                          ✕
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
-
-                {(() => {
-                  const sumAssigned = Math.round(paymentRows.reduce((s, r) => s + (parseFloat(r.amount) || 0), 0));
-                  const diff = Math.round(total) - sumAssigned;
-                  return (
-                    <div
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        fontSize: '13px',
-                        padding: '6px 8px',
-                        borderRadius: '6px',
-                        marginBottom: '10px',
-                        background: Math.abs(diff) <= 5 ? 'rgba(46, 204, 113, 0.14)' : 'rgba(253, 183, 64, 0.14)',
-                        color: Math.abs(diff) <= 5 ? '#2ecc71' : 'var(--ocre)',
-                        fontWeight: 600,
-                      }}
-                    >
-                      <span>Asignado: {formatARS(sumAssigned)}</span>
-                      <span>
-                        {Math.abs(diff) <= 5
-                          ? '✓ Total cubierto'
-                          : diff > 0
-                            ? `Faltan ${formatARS(diff)}`
-                            : `Sobran ${formatARS(Math.abs(diff))}`}
-                      </span>
-                    </div>
-                  );
-                })()}
-
-                <button
-                  type="button"
-                  className="t-btn t-btn--primary t-btn--block"
-                  disabled={saving}
-                  onClick={() => {
-                    const slices: PaymentSlice[] = paymentRows
-                      .map((r) => ({
-                        amount: parseFloat(r.amount) || 0,
-                        payment_method: r.payment_method,
-                        label: r.label,
-                      }))
-                      .filter((r) => r.amount > 0);
-                    if (slices.length === 0) {
-                      setError('Ingresá al menos un monto mayor a 0');
-                      return;
-                    }
-                    const sumSlices = Math.round(slices.reduce((acc, s) => acc + s.amount, 0));
-                    if (Math.abs(sumSlices - Math.round(total)) > 5) {
-                      setError(`La suma de los pagos (${formatARS(sumSlices)}) debe coincidir con el total (${formatARS(total)})`);
-                      return;
-                    }
-                    void doCheckout(slices[0]!.payment_method, slices);
-                  }}
-                >
-                  {saving ? 'Registrando…' : `Confirmar cobro dividido (${formatARS(total)})`}
-                </button>
-              </div>
-            )}
-            <button className="sheet__cancel" disabled={saving} onClick={() => setPaying(false)}>
-              Cancelar
-            </button>
-          </div>
-        </div>
+      {shiftSalesOpen && (
+        <ShiftSalesModal
+          cashSessionId={cashQuery.data?.status === 'open' ? cashQuery.data.id : null}
+          onClose={() => setShiftSalesOpen(false)}
+        />
       )}
 
       {result && (
-        <div className="overlay overlay--center">
-          <div className="sheet sheet--result">
-            <div className={`result-icon${result.kind === 'queued' ? ' result-icon--queued' : ''}`}>
-              {result.kind === 'queued' ? '⏳' : '✓'}
-            </div>
+        <div
+          className="overlay"
+          onClick={() => {
+            setResult(null);
+            if (posConfig.default_channel === 'ask_first' && enabledUiChannels.length > 1) {
+              setChannel(null);
+            }
+          }}
+        >
+          <div className="sheet sheet--center" onClick={(e) => e.stopPropagation()}>
+            <div className="ok-mark">✓</div>
             <h2 className="sheet__title">
-              {result.kind === 'online' && 'Venta registrada'}
-              {result.kind === 'queued' && 'Guardada sin conexión'}
-              {result.kind === 'round' && 'Comanda enviada'}
+              {result.kind === 'round'
+                ? 'Enviado a la cuenta'
+                : result.kind === 'online'
+                  ? result.saleNumber
+                    ? `Venta #${result.saleNumber} registrada`
+                    : 'Venta registrada'
+                  : 'Venta guardada offline'}
             </h2>
-            <p className="sheet__msg">
-              {result.kind === 'online' && 'La venta se registró correctamente.'}
-              {result.kind === 'queued' && 'Se enviará automáticamente cuando vuelva la conexión.'}
-              {result.kind === 'round' && `Quedó en la cuenta «${result.detail}». Se cobra al cerrar la cuenta.`}
-            </p>
-            {result.withoutCash && (
-              <p style={{ color: 'var(--ocre)', fontSize: '12px', fontWeight: 600, margin: '4px 0 8px' }}>
-                ⚠️ Registrada sin turno de caja abierto.
-              </p>
-            )}
-            {lastPrint && isNative() && (
-              <button
-                className="t-btn t-btn--block"
-                onClick={() => {
-                  setPrintMsg('Imprimiendo…');
-                  void tryPrint(lastPrint).then((err) => setPrintMsg(err ?? 'Impreso.'));
+            {result.detail && <p className="sheet__sub">{result.detail}</p>}
+            {result.changeAmount !== undefined && result.changeAmount > 0 && (
+              <p
+                style={{
+                  fontSize: 18,
+                  fontWeight: 800,
+                  color: 'var(--success, #68d391)',
+                  margin: '4px 0 8px',
                 }}
               >
-                🖨 Imprimir
-              </button>
+                Vuelto a entregar: {formatARS(result.changeAmount)}
+              </p>
             )}
-            {printMsg && <p className="sheet__msg">{printMsg}</p>}
-            <button className="t-btn t-btn--primary t-btn--block" onClick={() => setResult(null)}>
-              Nueva venta
-            </button>
+            {result.kind === 'queued' && (
+              <p className="sheet__sub">Se enviará sola apenas vuelva internet.</p>
+            )}
+            {result.withoutCash && (
+              <p className="sheet__sub" style={{ color: 'var(--ocre)', fontWeight: 600 }}>
+                ⚠️ Registrada sin caja abierta (visible en Reportes → Ventas sin caja).
+              </p>
+            )}
+            {printMsg && <p className="sheet__sub">{printMsg}</p>}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', width: '100%' }}>
+              {lastPrint && (
+                <button
+                  className="t-btn method-btn t-btn--block"
+                  onClick={async () => {
+                    const err = await tryPrint(lastPrint);
+                    setPrintMsg(err ?? 'Ticket impreso.');
+                  }}
+                >
+                  🖨 Imprimir ticket
+                </button>
+              )}
+              {result.kind === 'online' && result.saleId && allowShiftHistory && (
+                <button
+                  type="button"
+                  className="t-btn method-btn t-btn--block"
+                  onClick={() => setInvoiceOpen(true)}
+                >
+                  🧾 Emitir Factura ARCA
+                </button>
+              )}
+              {lastComanda && (
+                <button
+                  className="t-btn method-btn t-btn--block"
+                  onClick={async () => {
+                    const res = await dispatchComandas(lastComanda);
+                    setPrintMsg(res.error ?? 'Comanda impresa.');
+                  }}
+                >
+                  🍳 Imprimir comanda
+                </button>
+              )}
+              <button
+                className="t-btn t-btn--primary t-btn--block"
+                onClick={() => {
+                  setResult(null);
+                  setInvoiceOpen(false);
+                  if (posConfig.default_channel === 'ask_first' && enabledUiChannels.length > 1) {
+                    setChannel(null);
+                  }
+                }}
+              >
+                Nuevo pedido
+              </button>
+            </div>
           </div>
         </div>
+      )}
+
+      {invoiceOpen && result?.saleId && (
+        <InvoiceModal
+          saleId={result.saleId}
+          saleNumber={result.saleNumber}
+          total={result.total ?? 0}
+          discount={result.discount ?? 0}
+          paymentMethod={result.paymentMethod ?? 'cash'}
+          channel={result.channel ?? 'takeaway'}
+          lines={result.ticketLines ?? []}
+          onClose={() => setInvoiceOpen(false)}
+        />
       )}
     </div>
   );

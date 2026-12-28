@@ -291,17 +291,39 @@ final class SalesReportController
         [$bid, $fromDt, $toDt, $timeFilter] = $this->ctx($req);
         $pdo = Database::pdo();
 
-        $sql = "SELECT s.payment_method,
-                       COUNT(*) AS transactions_count,
-                       SUM(s.total) AS total_amount
-                  FROM sales s
-                 WHERE s.business_id = ? AND s.status = 'completed'
-                   AND s.created_at BETWEEN ? AND ? $timeFilter
-                 GROUP BY s.payment_method
-                 ORDER BY total_amount DESC";
-
-        $stmt = $pdo->prepare($sql);
-        $stmt->execute([$bid, $fromDt, $toDt]);
+        if (\Pizzalog\Services\SaleService::ensureSalePaymentsSchema($pdo)) {
+            $sql = "SELECT payment_method,
+                           COUNT(DISTINCT sale_id) AS transactions_count,
+                           SUM(amount) AS total_amount
+                      FROM (
+                        SELECT sp.payment_method, sp.amount, sp.sale_id
+                          FROM sale_payments sp
+                          JOIN sales s ON s.id = sp.sale_id
+                         WHERE s.business_id = ? AND s.status = 'completed'
+                           AND s.created_at BETWEEN ? AND ? $timeFilter
+                        UNION ALL
+                        SELECT s.payment_method, s.total AS amount, s.id AS sale_id
+                          FROM sales s
+                         WHERE s.business_id = ? AND s.status = 'completed'
+                           AND s.created_at BETWEEN ? AND ? $timeFilter
+                           AND NOT EXISTS (SELECT 1 FROM sale_payments sp WHERE sp.sale_id = s.id)
+                      ) t
+                     GROUP BY payment_method
+                     ORDER BY total_amount DESC";
+            $stmt = $pdo->prepare($sql);
+            $stmt->execute([$bid, $fromDt, $toDt, $bid, $fromDt, $toDt]);
+        } else {
+            $sql = "SELECT s.payment_method,
+                           COUNT(*) AS transactions_count,
+                           SUM(s.total) AS total_amount
+                      FROM sales s
+                     WHERE s.business_id = ? AND s.status = 'completed'
+                       AND s.created_at BETWEEN ? AND ? $timeFilter
+                     GROUP BY s.payment_method
+                     ORDER BY total_amount DESC";
+            $stmt = $pdo->prepare($sql);
+            $stmt->execute([$bid, $fromDt, $toDt]);
+        }
         $rows = $stmt->fetchAll();
 
         $labels = [

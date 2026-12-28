@@ -1,16 +1,22 @@
 import { useEffect, useRef, useState } from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import { useApi, useAuth } from '@/lib/auth';
+import { useBusiness } from '@/lib/business';
 import { useOnline } from '@/lib/network';
+import { canAccessCash, canAccessSettings, canTakeOrders } from '@/lib/permissions';
 import { useSync } from '@/offline/sync';
+import { OutboxModal } from '@/offline/OutboxModal';
 import { useCurrentCashSession } from '@/modules/cash/hooks';
+import { useOrders } from '@/modules/orders/hooks';
 import { getPrinterSettings } from '@/print/printer';
 import { ThemeToggle } from './ThemeToggle';
 import { useTheme } from './ThemeProvider';
+import { PinSwitcherModal } from './PinSwitcherModal';
 import {
   IconInicio,
   IconTurno,
   IconVenta,
+  IconPedidos,
   IconCuentas,
   IconCocina,
   IconAjustes,
@@ -18,23 +24,18 @@ import {
 
 export function Shell() {
   const { user, logout } = useAuth();
+  const { business } = useBusiness();
   const { resolved, toggle } = useTheme();
   const api = useApi();
   const online = useOnline();
-  const { pendingCount } = useSync();
+  const { pendingCount, failedCount } = useSync();
   const { data: cashSession } = useCurrentCashSession();
+  const ordersQuery = useOrders();
   const navigate = useNavigate();
 
-  const [business, setBusiness] = useState<{ name?: string; logo_url?: string | null } | null>(() => {
-    try {
-      const cached = localStorage.getItem('pizzalog_cached_business');
-      return cached ? JSON.parse(cached) : null;
-    } catch {
-      return null;
-    }
-  });
-
   const [menuOpen, setMenuOpen] = useState(false);
+  const [outboxOpen, setOutboxOpen] = useState(false);
+  const [pinOpen, setPinOpen] = useState(false);
   const [useDigitalKds, setUseDigitalKds] = useState(true);
   const [pwdModalOpen, setPwdModalOpen] = useState(false);
   const [currentPwd, setCurrentPwd] = useState('');
@@ -44,27 +45,19 @@ export function Shell() {
   const menuRef = useRef<HTMLDivElement>(null);
 
   const isCashOpen = Boolean(cashSession && cashSession.status === 'open');
+  const showCash = canAccessCash(user?.role);
+  const showOrders = canTakeOrders(user?.role);
+  const showSettings = canAccessSettings(user?.role);
+  const pendingOrdersCount = (ordersQuery.data ?? []).filter((o) => o.status === 'received').length;
 
   useEffect(() => {
-    void getPrinterSettings().then((s) => setUseDigitalKds(s.useDigitalKds !== false));
-    // También consultar configuración del negocio si está en línea
-    void api.business
-      .get()
-      .then((r) => {
-        if (r.business) {
-          setBusiness({ name: r.business.name, logo_url: r.business.logo_url });
-          try {
-            localStorage.setItem(
-              'pizzalog_cached_business',
-              JSON.stringify({ name: r.business.name, logo_url: r.business.logo_url }),
-            );
-          } catch {}
-        }
-        if (r.business.use_digital_kds !== undefined) {
-          setUseDigitalKds(r.business.use_digital_kds === 1);
-        }
-      })
-      .catch(() => {});
+    void getPrinterSettings().then((s) => {
+      if (business?.use_digital_kds !== undefined) {
+        setUseDigitalKds(business.use_digital_kds === 1 && s.useDigitalKds !== false);
+      } else {
+        setUseDigitalKds(s.useDigitalKds !== false);
+      }
+    });
 
     function onSettingsChange(e: Event) {
       const custom = e as CustomEvent<{ useDigitalKds?: boolean }>;
@@ -74,7 +67,7 @@ export function Shell() {
     }
     window.addEventListener('pizzalog:settings-changed', onSettingsChange);
     return () => window.removeEventListener('pizzalog:settings-changed', onSettingsChange);
-  }, [api]);
+  }, [business?.use_digital_kds]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -142,26 +135,43 @@ export function Shell() {
           )}
         </div>
         <div className="shell-top__right">
-          {pendingCount > 0 && (
-            <span className="pending-pill">{pendingCount} por enviar</span>
+          {(pendingCount > 0 || failedCount > 0) && (
+            <button
+              type="button"
+              className="pending-pill"
+              style={{
+                cursor: 'pointer',
+                border: failedCount > 0 ? '1px solid var(--red)' : 'none',
+                background: failedCount > 0 ? 'rgba(215, 56, 40, 0.2)' : undefined,
+                color: failedCount > 0 ? '#f0a59b' : undefined,
+              }}
+              onClick={() => setOutboxOpen(true)}
+              title="Ver cola de sincronización"
+            >
+              {failedCount > 0
+                ? `${failedCount} con error${pendingCount > 0 ? ` · ${pendingCount} pend.` : ''}`
+                : `${pendingCount} por enviar`}
+            </button>
           )}
-          <NavLink
-            to="/caja"
-            style={{
-              textDecoration: 'none',
-              padding: '3px 8px',
-              borderRadius: '12px',
-              fontSize: '12px',
-              fontWeight: 700,
-              background: isCashOpen ? 'rgba(108, 192, 112, 0.2)' : 'rgba(253, 183, 64, 0.2)',
-              color: isCashOpen ? 'var(--success)' : 'var(--ocre)',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '4px',
-            }}
-          >
-            {isCashOpen ? '🟢 Caja' : '🟡 Abrir Caja'}
-          </NavLink>
+          {showCash && (
+            <NavLink
+              to="/caja"
+              style={{
+                textDecoration: 'none',
+                padding: '3px 8px',
+                borderRadius: '12px',
+                fontSize: '12px',
+                fontWeight: 700,
+                background: isCashOpen ? 'rgba(108, 192, 112, 0.2)' : 'rgba(253, 183, 64, 0.2)',
+                color: isCashOpen ? 'var(--success)' : 'var(--ocre)',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '4px',
+              }}
+            >
+              {isCashOpen ? '🟢 Caja' : '🟡 Abrir Caja'}
+            </NavLink>
+          )}
           <span className={`net-pill${online ? '' : ' net-pill--off'}`}>
             <span className="net-dot" />
             {online ? 'En línea' : 'Sin conexión'}
@@ -229,53 +239,84 @@ export function Shell() {
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  style={{
-                    width: '100%',
-                    textAlign: 'left',
-                    background: 'none',
-                    border: 'none',
-                    color: 'var(--text)',
-                    padding: '10px 12px',
-                    borderRadius: '10px',
-                    fontSize: '14px',
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                  }}
-                  onClick={() => {
-                    setMenuOpen(false);
-                    navigate('/caja');
-                  }}
-                >
-                  <span>💵</span> Control de Turno / Caja
-                </button>
+                {showCash && (
+                  <button
+                    type="button"
+                    style={{
+                      width: '100%',
+                      textAlign: 'left',
+                      background: 'none',
+                      border: 'none',
+                      color: 'var(--text)',
+                      padding: '10px 12px',
+                      borderRadius: '10px',
+                      fontSize: '14px',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                    }}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      navigate('/caja');
+                    }}
+                  >
+                    <span>💵</span> Control de Turno / Caja
+                  </button>
+                )}
 
-                <button
-                  type="button"
-                  style={{
-                    width: '100%',
-                    textAlign: 'left',
-                    background: 'none',
-                    border: 'none',
-                    color: 'var(--text)',
-                    padding: '10px 12px',
-                    borderRadius: '10px',
-                    fontSize: '14px',
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                  }}
-                  onClick={() => {
-                    setMenuOpen(false);
-                    navigate('/ajustes');
-                  }}
-                >
-                  <span>⚙</span> Ajustes y Comanderas
-                </button>
+                {showSettings && (
+                  <button
+                    type="button"
+                    style={{
+                      width: '100%',
+                      textAlign: 'left',
+                      background: 'none',
+                      border: 'none',
+                      color: 'var(--text)',
+                      padding: '10px 12px',
+                      borderRadius: '10px',
+                      fontSize: '14px',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                    }}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      navigate('/ajustes');
+                    }}
+                  >
+                    <span>⚙</span> Ajustes y Comanderas
+                  </button>
+                )}
+
+                {online && (
+                  <button
+                    type="button"
+                    style={{
+                      width: '100%',
+                      textAlign: 'left',
+                      background: 'none',
+                      border: 'none',
+                      color: 'var(--ocre)',
+                      fontWeight: 700,
+                      padding: '10px 12px',
+                      borderRadius: '10px',
+                      fontSize: '14px',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                    }}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setPinOpen(true);
+                    }}
+                  >
+                    <span>🔄</span> Cambiar operador (PIN)
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -356,24 +397,60 @@ export function Shell() {
           </span>
           Inicio
         </NavLink>
-        <NavLink to="/caja" className="nav-item">
-          <span className="nav-item__icon">
-            <IconTurno isOpen={isCashOpen} />
-          </span>
-          Turno
-        </NavLink>
-        <NavLink to="/venta" className="nav-item">
-          <span className="nav-item__icon">
-            <IconVenta />
-          </span>
-          Venta
-        </NavLink>
-        <NavLink to="/salon" className="nav-item">
-          <span className="nav-item__icon">
-            <IconCuentas />
-          </span>
-          Cuentas
-        </NavLink>
+        {showCash && (
+          <NavLink to="/caja" className="nav-item">
+            <span className="nav-item__icon">
+              <IconTurno isOpen={isCashOpen} />
+            </span>
+            Turno
+          </NavLink>
+        )}
+        {showOrders && (
+          <NavLink to="/venta" className="nav-item">
+            <span className="nav-item__icon">
+              <IconVenta />
+            </span>
+            Pedido
+          </NavLink>
+        )}
+        {showOrders && (
+          <NavLink to="/pedidos" className="nav-item" style={{ position: 'relative' }}>
+            <span className="nav-item__icon">
+              <IconPedidos />
+            </span>
+            Pedidos
+            {pendingOrdersCount > 0 && (
+              <span
+                style={{
+                  position: 'absolute',
+                  top: 4,
+                  right: 6,
+                  minWidth: 16,
+                  height: 16,
+                  padding: '0 4px',
+                  borderRadius: 999,
+                  background: 'var(--ocre)',
+                  color: '#111',
+                  fontSize: 10,
+                  fontWeight: 800,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                {pendingOrdersCount}
+              </span>
+            )}
+          </NavLink>
+        )}
+        {showOrders && (
+          <NavLink to="/salon" className="nav-item">
+            <span className="nav-item__icon">
+              <IconCuentas />
+            </span>
+            Cuentas
+          </NavLink>
+        )}
         {useDigitalKds && (
           <NavLink to="/cocina" className="nav-item">
             <span className="nav-item__icon">
@@ -382,12 +459,14 @@ export function Shell() {
             Cocina
           </NavLink>
         )}
-        <NavLink to="/ajustes" className="nav-item">
-          <span className="nav-item__icon">
-            <IconAjustes />
-          </span>
-          Ajustes
-        </NavLink>
+        {showSettings && (
+          <NavLink to="/ajustes" className="nav-item">
+            <span className="nav-item__icon">
+              <IconAjustes />
+            </span>
+            Ajustes
+          </NavLink>
+        )}
       </nav>
 
       {pwdModalOpen && (
@@ -439,6 +518,8 @@ export function Shell() {
           </div>
         </div>
       )}
+      {outboxOpen && <OutboxModal onClose={() => setOutboxOpen(false)} />}
+      {pinOpen && <PinSwitcherModal onClose={() => setPinOpen(false)} />}
     </div>
   );
 }

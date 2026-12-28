@@ -15,6 +15,7 @@ use Pizzalog\Repositories\StockRepository;
 class SaleService
 {
     private static ?bool $hasTableSessionCol = null;
+    private static ?bool $hasSalePaymentsTable = null;
     private StockRepository $stock;
     private ComboRepository $combos;
 
@@ -22,13 +23,16 @@ class SaleService
     {
         $this->stock  = new StockRepository();
         $this->combos = new ComboRepository();
-        self::ensureTableSessionSchema(Database::pdo());
+        $pdo = Database::pdo();
+        self::ensureTableSessionSchema($pdo);
+        self::ensureSalePaymentsSchema($pdo);
     }
 
     /**
      * @param array<int, array{product_id:?int, product_name:string, unit_price:float,
      *                          quantity:float, line_total:float, track_stock:bool,
      *                          combo_selections?:array}> $lines
+     * @param array<int, array{payment_method:string, amount:float, label?:string}> $payments
      * @return int sale_id
      * @throws \DomainException si una selección de combo es inválida (→ 422)
      */
@@ -44,7 +48,9 @@ class SaleService
         ?string $note = null,
         ?int $tableSessionId = null,
         bool $createKitchenRound = false,
-        ?float $overrideTotal = null
+        ?float $overrideTotal = null,
+        ?string $createdAt = null,
+        array $payments = []
     ): int {
         $pdo = Database::pdo();
 
@@ -67,6 +73,7 @@ class SaleService
             $chLabel = match ($channel) {
                 'delivery' => "🛵 Delivery #$saleNumber",
                 'takeaway' => "🛍️ Llevar #$saleNumber",
+                'dine_in'  => "🍽️ Salón #$saleNumber",
                 default    => "Mostrador #$saleNumber",
             };
             if ($note) {
@@ -87,9 +94,12 @@ class SaleService
             $rItemStmt = $pdo->prepare(
                 'INSERT INTO table_round_items
                     (business_id, session_id, round_id, product_id, variant_id, name, qty, unit_price, note, status)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, "ordered")'
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, "ordered")'
             );
             foreach ($lines as $l) {
+                $itemNote = isset($l['note']) && is_string($l['note']) && trim($l['note']) !== ''
+                    ? trim($l['note'])
+                    : null;
                 $rItemStmt->execute([
                     $bid,
                     $tableSessionId,
@@ -99,32 +109,59 @@ class SaleService
                     $l['product_name'],
                     max(1, (int) round((float) $l['quantity'])),
                     $l['unit_price'],
+                    $itemNote,
                 ]);
             }
         }
 
         if (self::$hasTableSessionCol) {
-            $stmt = $pdo->prepare(
-                'INSERT INTO sales
-                    (business_id, sale_number, client_uuid, user_id, cash_session_id,
-                     subtotal, discount, total, payment_method, status, channel, note, table_session_id)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, "completed", ?, ?, ?)'
-            );
-            $stmt->execute([
-                $bid, $saleNumber, $clientUuid, $userId, $cashSessionId,
-                $subtotal, $discount, $total, $paymentMethod, $channel, $note, $tableSessionId,
-            ]);
+            if ($createdAt !== null) {
+                $stmt = $pdo->prepare(
+                    'INSERT INTO sales
+                        (business_id, sale_number, client_uuid, user_id, cash_session_id,
+                         subtotal, discount, total, payment_method, status, channel, note, table_session_id, created_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, "completed", ?, ?, ?, ?)'
+                );
+                $stmt->execute([
+                    $bid, $saleNumber, $clientUuid, $userId, $cashSessionId,
+                    $subtotal, $discount, $total, $paymentMethod, $channel, $note, $tableSessionId, $createdAt,
+                ]);
+            } else {
+                $stmt = $pdo->prepare(
+                    'INSERT INTO sales
+                        (business_id, sale_number, client_uuid, user_id, cash_session_id,
+                         subtotal, discount, total, payment_method, status, channel, note, table_session_id)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, "completed", ?, ?, ?)'
+                );
+                $stmt->execute([
+                    $bid, $saleNumber, $clientUuid, $userId, $cashSessionId,
+                    $subtotal, $discount, $total, $paymentMethod, $channel, $note, $tableSessionId,
+                ]);
+            }
         } else {
-            $stmt = $pdo->prepare(
-                'INSERT INTO sales
-                    (business_id, sale_number, client_uuid, user_id, cash_session_id,
-                     subtotal, discount, total, payment_method, status, channel, note)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, "completed", ?, ?)'
-            );
-            $stmt->execute([
-                $bid, $saleNumber, $clientUuid, $userId, $cashSessionId,
-                $subtotal, $discount, $total, $paymentMethod, $channel, $note,
-            ]);
+            if ($createdAt !== null) {
+                $stmt = $pdo->prepare(
+                    'INSERT INTO sales
+                        (business_id, sale_number, client_uuid, user_id, cash_session_id,
+                         subtotal, discount, total, payment_method, status, channel, note, created_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, "completed", ?, ?, ?)'
+                );
+                $stmt->execute([
+                    $bid, $saleNumber, $clientUuid, $userId, $cashSessionId,
+                    $subtotal, $discount, $total, $paymentMethod, $channel, $note, $createdAt,
+                ]);
+            } else {
+                $stmt = $pdo->prepare(
+                    'INSERT INTO sales
+                        (business_id, sale_number, client_uuid, user_id, cash_session_id,
+                         subtotal, discount, total, payment_method, status, channel, note)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, "completed", ?, ?)'
+                );
+                $stmt->execute([
+                    $bid, $saleNumber, $clientUuid, $userId, $cashSessionId,
+                    $subtotal, $discount, $total, $paymentMethod, $channel, $note,
+                ]);
+            }
         }
         $saleId = (int) $pdo->lastInsertId();
 
@@ -176,7 +213,66 @@ class SaleService
             }
         }
 
+        if (self::$hasSalePaymentsTable) {
+            $payStmt = $pdo->prepare(
+                'INSERT INTO sale_payments (business_id, sale_id, payment_method, amount, label)
+                 VALUES (?, ?, ?, ?, ?)'
+            );
+            if ($payments !== []) {
+                foreach ($payments as $p) {
+                    $amt = round((float) ($p['amount'] ?? 0), 2);
+                    if ($amt <= 0) {
+                        continue;
+                    }
+                    $lbl = isset($p['label']) && trim((string) $p['label']) !== ''
+                        ? mb_substr(trim((string) $p['label']), 0, 80)
+                        : null;
+                    $payStmt->execute([
+                        $bid,
+                        $saleId,
+                        (string) ($p['payment_method'] ?? $paymentMethod),
+                        $amt,
+                        $lbl,
+                    ]);
+                }
+            } elseif ($total > 0) {
+                $payStmt->execute([$bid, $saleId, $paymentMethod, $total, null]);
+            }
+        }
+
         return $saleId;
+    }
+
+    public static function ensureSalePaymentsSchema(\PDO $pdo): bool
+    {
+        if (self::$hasSalePaymentsTable !== null) {
+            return self::$hasSalePaymentsTable;
+        }
+
+        try {
+            $tbl = $pdo->query("SHOW TABLES LIKE 'sale_payments'")->fetch();
+            if (!$tbl) {
+                $pdo->exec(
+                    'CREATE TABLE IF NOT EXISTS sale_payments (
+                        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                        business_id INT UNSIGNED NOT NULL,
+                        sale_id BIGINT UNSIGNED NOT NULL,
+                        payment_method VARCHAR(32) NOT NULL,
+                        amount DECIMAL(12,2) NOT NULL,
+                        label VARCHAR(80) NULL DEFAULT NULL,
+                        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        INDEX idx_sp_sale (sale_id),
+                        INDEX idx_sp_biz_method (business_id, payment_method)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'
+                );
+                $tbl = $pdo->query("SHOW TABLES LIKE 'sale_payments'")->fetch();
+            }
+            self::$hasSalePaymentsTable = (bool) $tbl;
+        } catch (\Throwable) {
+            self::$hasSalePaymentsTable = false;
+        }
+
+        return self::$hasSalePaymentsTable ?? false;
     }
 
     public static function ensureTableSessionSchema(\PDO $pdo): bool

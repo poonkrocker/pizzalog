@@ -29,9 +29,10 @@ const CHANNEL_NAMES: Record<string, string> = {
   delivery: 'DELIVERY',
   counter: 'MOSTRADOR',
   salon: 'SALON',
+  dine_in: 'SALON',
 };
 
-/** Ticket de venta (Llevar / Delivery / Mostrador): se entrega al cliente. */
+/** Ticket de venta (Llevar / Delivery / Mostrador / Salón): se entrega al cliente. */
 export function saleTicket(input: {
   businessName: string;
   lines: TicketLine[];
@@ -40,6 +41,20 @@ export function saleTicket(input: {
   channel: string;
   width: number;
   discount?: number;
+  surcharge?: number;
+  cashReceived?: number;
+  changeAmount?: number;
+  openDrawer?: boolean;
+  logoRasterBytes?: string | null;
+  fiscalInvoice?: {
+    invoiceType: string;
+    pointOfSale: number;
+    invoiceNumber: number;
+    cae: string;
+    caeExpiration: string;
+    issuerCuit?: string;
+    receptorDoc?: string;
+  };
   receiptConfig?: ReceiptConfigInput;
   customer?: { name?: string; phone?: string; address?: string };
 }): string {
@@ -48,7 +63,10 @@ export function saleTicket(input: {
 
   const rc = input.receiptConfig;
   const showLogo = rc?.showLogo ?? rc?.show_logo ?? true;
-  if (showLogo) {
+  if (showLogo && input.logoRasterBytes) {
+    t.align('center').image(input.logoRasterBytes).feed(1);
+    t.align('center').bold(true).line(input.businessName).bold(false);
+  } else if (showLogo) {
     t.align('center').bold(true).size(2).line(input.businessName).size(1).bold(false);
   } else {
     t.align('center').bold(true).line(input.businessName).bold(false);
@@ -59,13 +77,25 @@ export function saleTicket(input: {
     t.align('center').wrapped(header.trim()).feed(1);
   }
 
+  if (input.fiscalInvoice) {
+    const pv = String(input.fiscalInvoice.pointOfSale).padStart(4, '0');
+    const num = String(input.fiscalInvoice.invoiceNumber).padStart(8, '0');
+    t.align('center').bold(true).line(`FACTURA ${input.fiscalInvoice.invoiceType} ${pv}-${num}`).bold(false);
+    if (input.fiscalInvoice.issuerCuit) {
+      t.align('center').line(`CUIT: ${input.fiscalInvoice.issuerCuit}`);
+    }
+    if (input.fiscalInvoice.receptorDoc) {
+      t.align('center').line(`Receptor: ${input.fiscalInvoice.receptorDoc}`);
+    }
+  }
+
   const ch = CHANNEL_NAMES[input.channel];
   if (ch) t.align('center').line(ch);
-  t.line(new Date().toLocaleString('es-AR', { dateStyle: 'short', timeStyle: 'short' }));
+  t.line(new Date().toLocaleString('es-AR', { dateStyle: 'short', timeStyle: 'short', hour12: false }));
   t.align('left').hr();
 
-  const showCust = rc?.showCustomerInfo ?? rc?.show_customer_info ?? false;
-  if (showCust && input.customer) {
+  const showCust = rc?.showCustomerInfo ?? rc?.show_customer_info ?? Boolean(input.customer?.name || input.customer?.address);
+  if (showCust && input.customer && (input.customer.name || input.customer.phone || input.customer.address)) {
     if (input.customer.name) t.line(`Cliente: ${input.customer.name}`);
     if (input.customer.phone) t.line(`Tel: ${input.customer.phone}`);
     if (input.customer.address) t.line(`Dir: ${input.customer.address}`);
@@ -79,17 +109,37 @@ export function saleTicket(input: {
   }
 
   t.hr();
-  if (input.discount && input.discount > 0) {
+  if ((input.discount && input.discount > 0) || (input.surcharge && input.surcharge > 0)) {
     const rawSubtotal = input.lines.reduce((s, l) => s + l.unitPrice * l.qty, 0);
     t.row('Subtotal', money(rawSubtotal));
-    t.row('Descuento', '-' + money(input.discount));
+    if (input.discount && input.discount > 0) {
+      t.row('Descuento', '-' + money(input.discount));
+    }
+    if (input.surcharge && input.surcharge > 0) {
+      t.row('Recargo', '+' + money(input.surcharge));
+    }
   }
   t.bold(true).size('tall').row('TOTAL', money(input.total)).size(1).bold(false);
   t.line(`Pago: ${paymentName(input.paymentMethod)}`);
+  if (input.cashReceived && input.cashReceived > 0) {
+    t.row('Recibido', money(input.cashReceived));
+    if (input.changeAmount !== undefined && input.changeAmount >= 0) {
+      t.bold(true).row('Vuelto', money(input.changeAmount)).bold(false);
+    }
+  }
+  if (input.fiscalInvoice) {
+    t.hr('-');
+    t.align('center').bold(true).line(`CAE: ${input.fiscalInvoice.cae}`).bold(false);
+    t.align('center').line(`Vto. CAE: ${input.fiscalInvoice.caeExpiration}`);
+    t.align('center').line('Comprobante autorizado ARCA');
+  }
   t.feed(1);
 
   const footer = rc?.footerText ?? rc?.footer_text ?? '¡Gracias por tu compra!';
   t.align('center').line(footer);
+  if (input.openDrawer) {
+    t.openDrawer(0);
+  }
   t.cut();
   return t.toString();
 }
@@ -181,12 +231,15 @@ export function comandaTicket(input: {
   groupTitle?: string; // e.g. "COCINA", "BARRA / BEBIDAS"
   roundNumber?: number;
   isReprint?: boolean;
+  isCancellation?: boolean;
 }): string {
   const t = new Esc(input.width);
   t.init();
 
   t.align('center').bold(true).size(2);
-  if (input.isReprint) {
+  if (input.isCancellation) {
+    t.line('** ANULACION **');
+  } else if (input.isReprint) {
     t.line('** REIMPRESION **');
   }
   t.line(input.groupTitle ? `COMANDA - ${input.groupTitle.toUpperCase()}` : 'COMANDA');
@@ -201,7 +254,7 @@ export function comandaTicket(input: {
   t.hr('-');
 
   for (const l of input.lines) {
-    t.bold(true).size('tall').line(`${l.qty} x ${l.label}`).size(1).bold(false);
+    t.bold(true).size('tall').line(`${input.isCancellation ? 'ANULAR ' : ''}${l.qty} x ${l.label}`).size(1).bold(false);
     if (l.note) t.wrapped(`>> ${l.note}`, 3);
     t.feed(1);
   }
