@@ -1,12 +1,44 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { Customer } from '@pizzalog/shared';
+import type {
+  Customer,
+  CustomerInsightsSort,
+  CustomerReconcileAction,
+  CustomerSortOption,
+} from '@pizzalog/shared';
 import { useApi } from '@/lib/auth';
 
-export function useCustomers(q: string) {
+export function useCustomers(q: string, sort: CustomerSortOption = 'name_asc') {
   const api = useApi();
   return useQuery({
-    queryKey: ['customers', q],
-    queryFn: () => api.customers.list(q || undefined).then((r) => r.customers),
+    queryKey: ['customers', 'original', q, sort],
+    queryFn: () => api.customers.list(q || undefined, sort).then((r) => r.customers),
+  });
+}
+
+export function useUnifiedCustomers(q: string, sort: CustomerSortOption = 'name_asc') {
+  const api = useApi();
+  return useQuery({
+    queryKey: ['customers', 'unified', q, sort],
+    queryFn: () => api.customers.unified({ q: q || undefined, sort }),
+  });
+}
+
+export function useCustomerInsights(params: {
+  q?: string;
+  segment?: string;
+  minOrders?: number;
+  sort?: CustomerInsightsSort;
+}) {
+  const api = useApi();
+  return useQuery({
+    queryKey: ['customers', 'insights', params],
+    queryFn: () =>
+      api.customers.insights({
+        q: params.q || undefined,
+        segment: params.segment && params.segment !== 'all' ? params.segment : undefined,
+        min_orders: params.minOrders,
+        sort: params.sort ?? 'orders_desc',
+      }),
   });
 }
 
@@ -28,3 +60,20 @@ export function useDeleteCustomer() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ['customers'] }),
   });
 }
+
+export function useReconcilePreview() {
+  const api = useApi();
+  return useMutation({
+    mutationFn: (deepseekApiKey?: string) => api.customers.reconcilePreview(deepseekApiKey),
+  });
+}
+
+export function useReconcileApply() {
+  const api = useApi();
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (actions: CustomerReconcileAction[]) => api.customers.reconcileApply(actions),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['customers'] }),
+  });
+}
+

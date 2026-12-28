@@ -427,14 +427,143 @@ export interface SupplyMovement {
   created_at: string;
 }
 
+export interface CustomerAddress {
+  id?: number | null;
+  label?: string | null;
+  address: string;
+  notes?: string | null;
+  is_primary?: boolean;
+}
+
 export interface Customer {
   id: number;
   name: string;
   phone: string | null;
   email: string | null;
   address: string | null;
+  addresses?: CustomerAddress[];
   notes: string | null;
   created_at: string;
+}
+
+export type CustomerSortOption = 'name_asc' | 'name_desc' | 'date_desc' | 'date_asc';
+
+export interface UnifiedCustomer {
+  key: string;
+  primary_customer_id: number | null;
+  source_customer_ids: number[];
+  duplicate_count: number;
+  in_crm: boolean;
+  name: string;
+  phone: string | null;
+  email: string | null;
+  notes: string | null;
+  address: string | null;
+  addresses: CustomerAddress[];
+  orders_count: number;
+  total_spent: number;
+  avg_ticket: number;
+  created_at: string;
+  last_order_at: string | null;
+  last_activity_at: string;
+}
+
+export interface UnifiedCustomersStats {
+  total_unified: number;
+  total_raw_crm: number;
+  duplicate_groups: number;
+  orders_only_count: number;
+  multi_address_count: number;
+}
+
+export interface UnifiedCustomersResponse {
+  customers: UnifiedCustomer[];
+  stats: UnifiedCustomersStats;
+}
+
+export type CustomerSegment = 'vip' | 'recurrent' | 'at_risk' | 'new';
+export type CustomerInsightsSort = 'orders_desc' | 'spent_desc' | 'recent_desc' | 'ticket_desc';
+
+export interface CustomerFavoriteProduct {
+  name: string;
+  qty: number;
+}
+
+export interface CustomerInsight {
+  key: string;
+  customer_id: number | null;
+  name: string;
+  phone: string | null;
+  addresses: string[];
+  orders_count: number;
+  total_spent: number;
+  avg_ticket: number;
+  first_order_at: string;
+  last_order_at: string;
+  days_since_last_order: number;
+  avg_days_between_orders: number | null;
+  favorite_products: CustomerFavoriteProduct[];
+  favorite_channel: string | null;
+  favorite_payment_method: string | null;
+  segment: CustomerSegment;
+}
+
+export interface CustomerInsightsSummary {
+  total_ordering_customers: number;
+  recurrent_customers: number;
+  vip_customers: number;
+  at_risk_customers: number;
+  repeat_rate_pct: number;
+  avg_orders_per_customer: number;
+  total_orders: number;
+  total_revenue: number;
+  avg_ticket: number;
+  multi_address_customers: number;
+}
+
+export interface CustomerInsightsResponse {
+  summary: CustomerInsightsSummary;
+  customers: CustomerInsight[];
+}
+
+export type CustomerReconcileActionType = 'merge' | 'format' | 'import_from_orders';
+
+export interface CustomerReconcileAction {
+  action_id: string;
+  type: CustomerReconcileActionType;
+  primary_customer_id: number | null;
+  merge_customer_ids: number[];
+  reason: string;
+  before: {
+    name: string;
+    phone: string | null;
+    email: string | null;
+    addresses: string[];
+  };
+  after: {
+    name: string;
+    phone: string | null;
+    email: string | null;
+    notes: string | null;
+    addresses: CustomerAddress[];
+  };
+  source: 'deepseek' | 'local' | 'orders';
+}
+
+export interface CustomerReconcilePreviewResponse {
+  ai_used: boolean;
+  ai_model: string | null;
+  ai_note: string | null;
+  has_server_key: boolean;
+  total_actions: number;
+  actions: CustomerReconcileAction[];
+}
+
+export interface CustomerReconcileApplyResponse {
+  applied_formats: number;
+  merged_records: number;
+  imported_from_orders: number;
+  addresses_saved: number;
 }
 
 // --- Pedidos (Delivery / Takeaway) ----------------------------------------

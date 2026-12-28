@@ -336,6 +336,10 @@ $router->post('/supplies/{id}/movement', [SupplyController::class, 'movement'], 
 
 // --- Clientes ---------------------------------------------------------
 $router->get('/customers', [CustomerController::class, 'index'], [$auth]);
+$router->get('/customers/unified', [CustomerController::class, 'unified'], [$auth]);
+$router->get('/customers/insights', [CustomerController::class, 'insights'], [$auth, $manage]);
+$router->post('/customers/reconcile/preview', [CustomerController::class, 'reconcilePreview'], [$auth, $manage]);
+$router->post('/customers/reconcile/apply', [CustomerController::class, 'reconcileApply'], [$auth, $manage]);
 $router->post('/customers', [CustomerController::class, 'store'], [$auth]);
 $router->get('/customers/{id}', [CustomerController::class, 'show'], [$auth]);
 $router->put('/customers/{id}', [CustomerController::class, 'update'], [$auth, $manage]);
