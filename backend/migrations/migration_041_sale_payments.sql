@@ -11,4 +11,4 @@ CREATE TABLE IF NOT EXISTS sale_payments (
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX idx_sp_sale (sale_id),
   INDEX idx_sp_biz_method (business_id, payment_method)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

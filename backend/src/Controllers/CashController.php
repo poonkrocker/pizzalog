@@ -219,25 +219,25 @@ class CashController
         $pdo = Database::pdo();
 
         if (\Pizzalog\Services\SaleService::ensureSalePaymentsSchema($pdo)) {
-            $stmt = $pdo->prepare(
-                'SELECT (
-                    COALESCE((
-                        SELECT SUM(sp.amount)
-                          FROM sale_payments sp
-                          JOIN sales s ON s.id = sp.sale_id
-                         WHERE s.cash_session_id = ? AND s.status = "completed" AND sp.payment_method = "cash"
-                    ), 0)
-                    +
-                    COALESCE((
-                        SELECT SUM(s.total)
-                          FROM sales s
-                         WHERE s.cash_session_id = ? AND s.status = "completed" AND s.payment_method = "cash"
-                           AND NOT EXISTS (SELECT 1 FROM sale_payments sp WHERE sp.sale_id = s.id)
-                    ), 0)
-                ) AS cash_total'
+            $s1 = $pdo->prepare(
+                'SELECT COALESCE(SUM(sp.amount), 0)
+                   FROM sale_payments sp
+                   JOIN sales s ON s.id = sp.sale_id
+                  WHERE s.cash_session_id = ? AND s.status = "completed" AND sp.payment_method = "cash"'
             );
-            $stmt->execute([$sessionId, $sessionId]);
-            $cashSales = (float) $stmt->fetchColumn();
+            $s1->execute([$sessionId]);
+            $splitCash = (float) $s1->fetchColumn();
+
+            $s2 = $pdo->prepare(
+                'SELECT COALESCE(SUM(s.total), 0)
+                   FROM sales s
+                  WHERE s.cash_session_id = ? AND s.status = "completed" AND s.payment_method = "cash"
+                    AND NOT EXISTS (SELECT 1 FROM sale_payments sp WHERE sp.sale_id = s.id)'
+            );
+            $s2->execute([$sessionId]);
+            $legacyCash = (float) $s2->fetchColumn();
+
+            $cashSales = $splitCash + $legacyCash;
         } else {
             $stmt = $pdo->prepare(
                 'SELECT COALESCE(SUM(total), 0) FROM sales
@@ -269,30 +269,57 @@ class CashController
     {
         $pdo = Database::pdo();
         if (\Pizzalog\Services\SaleService::ensureSalePaymentsSchema($pdo)) {
-            $stmt = $pdo->prepare(
-                'SELECT payment_method, COALESCE(SUM(amount), 0) AS total, COUNT(DISTINCT sale_id) AS count
-                   FROM (
-                       SELECT sp.payment_method, sp.amount, sp.sale_id
-                         FROM sale_payments sp
-                         JOIN sales s ON s.id = sp.sale_id
-                        WHERE s.cash_session_id = ? AND s.status = "completed"
-                       UNION ALL
-                       SELECT s.payment_method, s.total AS amount, s.id AS sale_id
-                         FROM sales s
-                        WHERE s.cash_session_id = ? AND s.status = "completed"
-                          AND NOT EXISTS (SELECT 1 FROM sale_payments sp WHERE sp.sale_id = s.id)
-                   ) t
-                  GROUP BY payment_method'
+            // Dos consultas separadas unificadas en PHP: evita UNION entre collations distintas en MySQL 8.4 (Error 1267).
+            $byMethod = [];
+
+            $s1 = $pdo->prepare(
+                'SELECT sp.payment_method, COALESCE(SUM(sp.amount), 0) AS total, COUNT(DISTINCT sp.sale_id) AS count
+                   FROM sale_payments sp
+                   JOIN sales s ON s.id = sp.sale_id
+                  WHERE s.cash_session_id = ? AND s.status = "completed"
+                  GROUP BY sp.payment_method'
             );
-            $stmt->execute([$sessionId, $sessionId]);
-        } else {
-            $stmt = $pdo->prepare(
-                'SELECT payment_method, COALESCE(SUM(total), 0) AS total, COUNT(*) AS count
-                   FROM sales WHERE cash_session_id = ? AND status = "completed"
-                  GROUP BY payment_method'
+            $s1->execute([$sessionId]);
+            foreach ($s1->fetchAll() as $r) {
+                $m = (string) $r['payment_method'];
+                $byMethod[$m] = [
+                    'payment_method' => $m,
+                    'total'          => (float) $r['total'],
+                    'count'          => (int) $r['count'],
+                ];
+            }
+
+            $s2 = $pdo->prepare(
+                'SELECT s.payment_method, COALESCE(SUM(s.total), 0) AS total, COUNT(*) AS count
+                   FROM sales s
+                  WHERE s.cash_session_id = ? AND s.status = "completed"
+                    AND NOT EXISTS (SELECT 1 FROM sale_payments sp WHERE sp.sale_id = s.id)
+                  GROUP BY s.payment_method'
             );
-            $stmt->execute([$sessionId]);
+            $s2->execute([$sessionId]);
+            foreach ($s2->fetchAll() as $r) {
+                $m = (string) $r['payment_method'];
+                if (isset($byMethod[$m])) {
+                    $byMethod[$m]['total'] = round($byMethod[$m]['total'] + (float) $r['total'], 2);
+                    $byMethod[$m]['count'] += (int) $r['count'];
+                } else {
+                    $byMethod[$m] = [
+                        'payment_method' => $m,
+                        'total'          => (float) $r['total'],
+                        'count'          => (int) $r['count'],
+                    ];
+                }
+            }
+
+            return array_values($byMethod);
         }
+
+        $stmt = $pdo->prepare(
+            'SELECT payment_method, COALESCE(SUM(total), 0) AS total, COUNT(*) AS count
+               FROM sales WHERE cash_session_id = ? AND status = "completed"
+              GROUP BY payment_method'
+        );
+        $stmt->execute([$sessionId]);
         return array_map(static fn(array $r): array => [
             'payment_method' => $r['payment_method'],
             'total'          => (float) $r['total'],
