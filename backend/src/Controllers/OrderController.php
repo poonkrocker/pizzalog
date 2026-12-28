@@ -251,8 +251,8 @@ class OrderController
             ->execute([$status, $id, $bid]);
 
         $updated = $this->withItems($this->findOwned($bid, $id));
-        if ($order['status'] === 'received' && in_array($status, ['confirmed', 'preparing'], true)) {
-            $this->dispatchOrderToKitchen($bid, $userId, $updated);
+        if (in_array($status, ['confirmed', 'preparing'], true)) {
+            $this->dispatchOrderToKitchen($bid, $userId, $updated, $status === 'preparing' ? 'preparing' : 'pending');
         }
 
         Response::ok(['order' => $updated]);
@@ -342,6 +342,8 @@ class OrderController
             throw $e;
         }
 
+        $this->syncOrderKitchenRoundStatus($bid, $order, 'served');
+
         Response::ok([
             'order'   => $this->withItems($this->findOwned($bid, $id)),
             'sale_id' => $saleId,
@@ -372,6 +374,7 @@ class OrderController
         Database::pdo()
             ->prepare('UPDATE orders SET status = "cancelled" WHERE id = ? AND business_id = ?')
             ->execute([$id, $bid]);
+        $this->syncOrderKitchenRoundStatus($bid, $order, 'cancelled');
     }
 
     private function findOwned(int $bid, int $id): array
@@ -451,27 +454,10 @@ class OrderController
         return $map;
     }
 
-    /**
-     * Genera una ronda en cocina (KDS) para un pedido web/delivery/whatsapp confirmado.
-     * Es idempotente por etiqueta para evitar comandas duplicadas del mismo pedido.
-     */
-    private function dispatchOrderToKitchen(int $bid, int $userId, array $order): void
+    private function buildOrderKitchenPrefix(array $order): string
     {
-        $items = $order['items'] ?? [];
-        if (!is_array($items) || $items === []) {
-            return;
-        }
-
-        $pdo = Database::pdo();
-        $kdsStmt = $pdo->prepare('SELECT use_digital_kds FROM businesses WHERE id = ? LIMIT 1');
-        $kdsStmt->execute([$bid]);
-        $kdsVal = $kdsStmt->fetchColumn();
-        if ($kdsVal !== false && (int) $kdsVal === 0) {
-            return;
-        }
-
         $num = $order['order_number'] ?? $order['id'];
-        $prefix = match ($order['channel'] ?? 'delivery') {
+        return match ($order['channel'] ?? 'delivery') {
             'takeaway'  => "🛍️ Llevar #$num",
             'web'       => "🌐 Web #$num",
             'whatsapp'  => "💬 WhatsApp #$num",
@@ -479,18 +465,46 @@ class OrderController
             'rappi'     => "🛵 Rappi #$num",
             default     => "🛵 Delivery #$num",
         };
-        $customerSuffix = !empty($order['customer_name']) ? ' · ' . mb_substr((string) $order['customer_name'], 0, 30) : '';
-        $label = $prefix . $customerSuffix;
+    }
 
-        $existsStmt = $pdo->prepare(
-            'SELECT id FROM table_sessions WHERE business_id = ? AND label LIKE ? LIMIT 1'
-        );
-        $existsStmt->execute([$bid, $prefix . '%']);
-        if ($existsStmt->fetchColumn()) {
+    /**
+     * Genera (o actualiza) una ronda en cocina (KDS) para un pedido confirmado/en preparación.
+     * Se crea siempre —incluso si el local usa hoy comandas en papel— para que el KDS
+     * muestre el pedido al instante y se limpie automáticamente al entregarlo o cancelarlo.
+     */
+    private function dispatchOrderToKitchen(int $bid, int $userId, array $order, string $initialStatus = 'pending'): void
+    {
+        $items = $order['items'] ?? [];
+        if (!is_array($items) || $items === []) {
             return;
         }
 
+        $pdo = Database::pdo();
+        $prefix = $this->buildOrderKitchenPrefix($order);
+        $customerSuffix = !empty($order['customer_name']) ? ' · ' . mb_substr((string) $order['customer_name'], 0, 30) : '';
+        $label = $prefix . $customerSuffix;
+
         try {
+            // Chequear coincidencia exacta de pedido (evita colisión #1 con #10)
+            $existsStmt = $pdo->prepare(
+                'SELECT id FROM table_sessions
+                  WHERE business_id = ?
+                    AND status != "cancelled"
+                    AND (label = ? OR label LIKE ?)
+                  ORDER BY id DESC LIMIT 1'
+            );
+            $existsStmt->execute([$bid, $prefix, $prefix . ' · %']);
+            $existingSessionId = $existsStmt->fetchColumn();
+            if ($existingSessionId) {
+                if ($initialStatus === 'preparing') {
+                    $pdo->prepare(
+                        'UPDATE table_rounds SET status = "preparing"
+                          WHERE business_id = ? AND session_id = ? AND status = "pending"'
+                    )->execute([$bid, (int) $existingSessionId]);
+                }
+                return;
+            }
+
             $noteParts = array_filter([
                 !empty($order['address']) ? 'Dir: ' . $order['address'] : null,
                 !empty($order['notes']) ? (string) $order['notes'] : null,
@@ -503,10 +517,11 @@ class OrderController
             )->execute([$bid, $label, $userId, $note]);
             $sessionId = (int) $pdo->lastInsertId();
 
+            $roundStatus = in_array($initialStatus, ['pending', 'preparing'], true) ? $initialStatus : 'pending';
             $pdo->prepare(
                 'INSERT INTO table_rounds (business_id, session_id, number, status, note, created_by)
-                 VALUES (?, ?, 1, "pending", ?, ?)'
-            )->execute([$bid, $sessionId, $note, $userId]);
+                 VALUES (?, ?, 1, ?, ?, ?)'
+            )->execute([$bid, $sessionId, $roundStatus, $note, $userId]);
             $roundId = (int) $pdo->lastInsertId();
 
             $itemStmt = $pdo->prepare(
@@ -528,6 +543,32 @@ class OrderController
             }
         } catch (\Throwable $e) {
             error_log('dispatchOrderToKitchen falló: ' . $e->getMessage());
+        }
+    }
+
+    /** Sincroniza el cierre/cancelación del pedido con su ronda en KDS para no acumular comandas viejas. */
+    private function syncOrderKitchenRoundStatus(int $bid, array $order, string $targetStatus): void
+    {
+        try {
+            $pdo = Database::pdo();
+            $prefix = $this->buildOrderKitchenPrefix($order);
+            $stmt = $pdo->prepare(
+                'SELECT id FROM table_sessions
+                  WHERE business_id = ?
+                    AND (label = ? OR label LIKE ?)
+                  ORDER BY id DESC LIMIT 1'
+            );
+            $stmt->execute([$bid, $prefix, $prefix . ' · %']);
+            $sessionId = $stmt->fetchColumn();
+            if (!$sessionId) {
+                return;
+            }
+            $pdo->prepare(
+                'UPDATE table_rounds SET status = ?
+                  WHERE business_id = ? AND session_id = ? AND status NOT IN ("served", "cancelled")'
+            )->execute([$targetStatus, $bid, (int) $sessionId]);
+        } catch (\Throwable $e) {
+            error_log('syncOrderKitchenRoundStatus falló: ' . $e->getMessage());
         }
     }
 }

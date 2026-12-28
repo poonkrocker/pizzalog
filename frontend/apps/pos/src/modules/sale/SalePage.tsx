@@ -354,7 +354,8 @@ export function SalePage() {
         withoutCash: !isCashOpen,
       });
       void getPrinterSettings().then((settings) => {
-        if (settings.autoComanda) {
+        const paperMode = settings.useDigitalKds === false || business?.use_digital_kds === 0;
+        if (settings.autoComanda || paperMode) {
           void dispatchComandas(comandaInput).then((r) => {
             if (r.error) setPrintMsg(r.error);
           });

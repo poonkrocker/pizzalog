@@ -40,6 +40,17 @@ const CHANNEL_BADGE: Record<string, string> = {
   counter: '🏪 Mostrador',
 };
 
+const CHANNEL_PRINT_LABEL: Record<string, string> = {
+  web: 'WEB',
+  whatsapp: 'WHATSAPP',
+  delivery: 'DELIVERY',
+  takeaway: 'LLEVAR',
+  phone: 'TELEFONO',
+  pedidosya: 'PEDIDOSYA',
+  rappi: 'RAPPI',
+  counter: 'MOSTRADOR',
+};
+
 type FilterTab = 'active' | 'received' | 'preparing' | 'on_the_way' | 'history';
 
 function cleanPhoneForWa(phone?: string | null): string {
@@ -147,9 +158,19 @@ export function OrdersPage() {
       const full = await ensureOrderDetail(order);
       const items = full.items ?? [];
       if (items.length === 0) return;
+      const chLabel = CHANNEL_PRINT_LABEL[full.channel] ?? 'PEDIDO';
+      const accountInfo = [
+        full.customer_name,
+        full.address,
+        full.customer_phone ? `Tel: ${full.customer_phone}` : null,
+        full.notes ? `Nota: ${full.notes}` : null,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+
       const res = await dispatchComandas({
-        place: `${CHANNEL_BADGE[full.channel] ?? 'PEDIDO'} #${full.order_number ?? full.id}`,
-        account: [full.customer_name, full.address].filter(Boolean).join(' · ') || undefined,
+        place: `${chLabel} #${full.order_number ?? full.id}`,
+        account: accountInfo || undefined,
         isReprint,
         lines: items.map((it) => {
           const p = catalog.data?.products?.find((prod) => prod.id === it.product_id);
@@ -177,7 +198,8 @@ export function OrdersPage() {
       notify(`Pedido #${order.order_number ?? order.id} → ${STATUS_META[next].label}`, 'success');
       if (order.status === 'received' && (next === 'confirmed' || next === 'preparing')) {
         const settings = await getPrinterSettings();
-        if (settings.autoComanda) {
+        const paperMode = settings.useDigitalKds === false || business?.use_digital_kds === 0;
+        if (settings.autoComanda || paperMode) {
           void printOrderComanda(res.order, false);
         }
       }
