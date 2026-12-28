@@ -1049,8 +1049,17 @@ class PublicController
         if (isset($index['exact']['pizza ' . $norm])) {
             return $index['exact']['pizza ' . $norm];
         }
-        // Cualquier opción de cerveza ("Cerveza Fermentum APA", "Cerveza Sour Frutos rojos") → producto maestro "Cerveza"
-        if ($index['beer'] !== null && (str_starts_with($norm, 'cerveza ') || $norm === 'cerveza')) {
+        // Cualquier opción de cerveza ("Cerveza Fermentum APA", "Stella Noire", "Peroni") → producto maestro "Cerveza"
+        if (
+            $index['beer'] !== null
+            && (
+                str_starts_with($norm, 'cerveza ')
+                || $norm === 'cerveza'
+                || str_starts_with($norm, 'stella')
+                || str_starts_with($norm, 'peroni')
+                || str_starts_with($norm, 'fermentum')
+            )
+        ) {
             return $index['beer'];
         }
         return null;

@@ -14,10 +14,11 @@ START TRANSACTION;
 -- -----------------------------------------------------------------------------
 -- 1. CATEGORÍA DUPLICADA "Bebidas" (131) → "Bebida" (55) + VARIANTES DE CERVEZA (706)
 -- -----------------------------------------------------------------------------
--- 1a. Agregar en Cerveza (id = 706, option_id = 1 'Marca') las 2 variedades
---     nuevas importadas desde carta.arrabbiata.com.ar que aún no eran variantes:
+-- 1a. Agregar en Cerveza (id = 706, option_id = 1 'Marca') las 3 variedades
+--     nuevas que faltaban como variantes:
 --     - Sour Frutos Rojos ($8.000)
 --     - Euro Pils ($7.000)
+--     - Stella Noire ($8.000, costo $3.600 — antes suelta como id 1274)
 
 INSERT INTO product_option_values (business_id, option_id, value, sort_order)
 SELECT 1, 1, 'Sour Frutos Rojos', 10
@@ -29,6 +30,11 @@ SELECT 1, 1, 'Euro Pils', 11
 WHERE EXISTS (SELECT 1 FROM product_options WHERE id = 1 AND business_id = 1 AND product_id = 706)
   AND NOT EXISTS (SELECT 1 FROM product_option_values WHERE business_id = 1 AND option_id = 1 AND LOWER(value) = 'euro pils');
 
+INSERT INTO product_option_values (business_id, option_id, value, sort_order)
+SELECT 1, 1, 'Stella Noire', 12
+WHERE EXISTS (SELECT 1 FROM product_options WHERE id = 1 AND business_id = 1 AND product_id = 706)
+  AND NOT EXISTS (SELECT 1 FROM product_option_values WHERE business_id = 1 AND option_id = 1 AND LOWER(value) = 'stella noire');
+
 INSERT INTO product_variants (business_id, product_id, label, price, cost, cost_is_current, sku, sort_order, is_active)
 SELECT 1, 706, 'Sour Frutos Rojos', 8000.00, 0.00, 0, NULL, 10, 1
 WHERE NOT EXISTS (SELECT 1 FROM product_variants WHERE business_id = 1 AND product_id = 706 AND LOWER(label) = 'sour frutos rojos');
@@ -37,37 +43,44 @@ INSERT INTO product_variants (business_id, product_id, label, price, cost, cost_
 SELECT 1, 706, 'Euro Pils', 7000.00, 0.00, 0, NULL, 11, 1
 WHERE NOT EXISTS (SELECT 1 FROM product_variants WHERE business_id = 1 AND product_id = 706 AND LOWER(label) = 'euro pils');
 
+INSERT INTO product_variants (business_id, product_id, label, price, cost, cost_is_current, sku, sort_order, is_active)
+SELECT 1, 706, 'Stella Noire', 8000.00, 3600.00, 0, NULL, 12, 1
+WHERE NOT EXISTS (SELECT 1 FROM product_variants WHERE business_id = 1 AND product_id = 706 AND LOWER(label) = 'stella noire');
+
 SET @var_sour     = (SELECT id FROM product_variants WHERE business_id = 1 AND product_id = 706 AND LOWER(label) = 'sour frutos rojos' LIMIT 1);
 SET @var_europils = (SELECT id FROM product_variants WHERE business_id = 1 AND product_id = 706 AND LOWER(label) = 'euro pils' LIMIT 1);
+SET @var_stella   = (SELECT id FROM product_variants WHERE business_id = 1 AND product_id = 706 AND LOWER(label) = 'stella noire' LIMIT 1);
 
--- 1b. Reasignar referencias históricas de las 8 cervezas sueltas (1250..1271)
+-- 1b. Reasignar referencias históricas de las 9 cervezas sueltas (1250..1274)
 --     al producto maestro Cerveza (706) + su variante exacta:
 --     1250 Lager -> var 19 | 1253 APA -> var 1 | 1256 Amber Lager -> var 4
 --     1259 Hoppy Lager -> var 13 | 1262 Juicy IPA -> var 16 | 1265 Session IPA -> var 25
---     1268 Sour Frutos rojos -> @var_sour | 1271 Euro pills -> @var_europils
+--     1268 Sour Frutos rojos -> @var_sour | 1271 Euro pills -> @var_europils | 1274 Stella Noire -> @var_stella
 
-UPDATE sale_items SET product_id = 706, variant_id = COALESCE(variant_id, 19)          WHERE product_id = 1250;
-UPDATE sale_items SET product_id = 706, variant_id = COALESCE(variant_id, 1)           WHERE product_id = 1253;
-UPDATE sale_items SET product_id = 706, variant_id = COALESCE(variant_id, 4)           WHERE product_id = 1256;
-UPDATE sale_items SET product_id = 706, variant_id = COALESCE(variant_id, 13)          WHERE product_id = 1259;
-UPDATE sale_items SET product_id = 706, variant_id = COALESCE(variant_id, 16)          WHERE product_id = 1262;
-UPDATE sale_items SET product_id = 706, variant_id = COALESCE(variant_id, 25)          WHERE product_id = 1265;
-UPDATE sale_items SET product_id = 706, variant_id = COALESCE(variant_id, @var_sour)   WHERE product_id = 1268;
+UPDATE sale_items SET product_id = 706, variant_id = COALESCE(variant_id, 19)            WHERE product_id = 1250;
+UPDATE sale_items SET product_id = 706, variant_id = COALESCE(variant_id, 1)             WHERE product_id = 1253;
+UPDATE sale_items SET product_id = 706, variant_id = COALESCE(variant_id, 4)             WHERE product_id = 1256;
+UPDATE sale_items SET product_id = 706, variant_id = COALESCE(variant_id, 13)            WHERE product_id = 1259;
+UPDATE sale_items SET product_id = 706, variant_id = COALESCE(variant_id, 16)            WHERE product_id = 1262;
+UPDATE sale_items SET product_id = 706, variant_id = COALESCE(variant_id, 25)            WHERE product_id = 1265;
+UPDATE sale_items SET product_id = 706, variant_id = COALESCE(variant_id, @var_sour)     WHERE product_id = 1268;
 UPDATE sale_items SET product_id = 706, variant_id = COALESCE(variant_id, @var_europils) WHERE product_id = 1271;
+UPDATE sale_items SET product_id = 706, variant_id = COALESCE(variant_id, @var_stella)   WHERE product_id = 1274;
 
-UPDATE table_round_items SET product_id = 706, variant_id = COALESCE(variant_id, 19)          WHERE business_id = 1 AND product_id = 1250;
-UPDATE table_round_items SET product_id = 706, variant_id = COALESCE(variant_id, 1)           WHERE business_id = 1 AND product_id = 1253;
-UPDATE table_round_items SET product_id = 706, variant_id = COALESCE(variant_id, 4)           WHERE business_id = 1 AND product_id = 1256;
-UPDATE table_round_items SET product_id = 706, variant_id = COALESCE(variant_id, 13)          WHERE business_id = 1 AND product_id = 1259;
-UPDATE table_round_items SET product_id = 706, variant_id = COALESCE(variant_id, 16)          WHERE business_id = 1 AND product_id = 1262;
-UPDATE table_round_items SET product_id = 706, variant_id = COALESCE(variant_id, 25)          WHERE business_id = 1 AND product_id = 1265;
-UPDATE table_round_items SET product_id = 706, variant_id = COALESCE(variant_id, @var_sour)   WHERE business_id = 1 AND product_id = 1268;
+UPDATE table_round_items SET product_id = 706, variant_id = COALESCE(variant_id, 19)            WHERE business_id = 1 AND product_id = 1250;
+UPDATE table_round_items SET product_id = 706, variant_id = COALESCE(variant_id, 1)             WHERE business_id = 1 AND product_id = 1253;
+UPDATE table_round_items SET product_id = 706, variant_id = COALESCE(variant_id, 4)             WHERE business_id = 1 AND product_id = 1256;
+UPDATE table_round_items SET product_id = 706, variant_id = COALESCE(variant_id, 13)            WHERE business_id = 1 AND product_id = 1259;
+UPDATE table_round_items SET product_id = 706, variant_id = COALESCE(variant_id, 16)            WHERE business_id = 1 AND product_id = 1262;
+UPDATE table_round_items SET product_id = 706, variant_id = COALESCE(variant_id, 25)            WHERE business_id = 1 AND product_id = 1265;
+UPDATE table_round_items SET product_id = 706, variant_id = COALESCE(variant_id, @var_sour)     WHERE business_id = 1 AND product_id = 1268;
 UPDATE table_round_items SET product_id = 706, variant_id = COALESCE(variant_id, @var_europils) WHERE business_id = 1 AND product_id = 1271;
+UPDATE table_round_items SET product_id = 706, variant_id = COALESCE(variant_id, @var_stella)   WHERE business_id = 1 AND product_id = 1274;
 
-UPDATE order_items SET product_id = 706 WHERE product_id IN (1250, 1253, 1256, 1259, 1262, 1265, 1268, 1271);
-UPDATE loyverse_product_links SET product_id = 706 WHERE business_id = 1 AND product_id IN (1250, 1253, 1256, 1259, 1262, 1265, 1268, 1271);
+UPDATE order_items SET product_id = 706 WHERE product_id IN (1250, 1253, 1256, 1259, 1262, 1265, 1268, 1271, 1274);
+UPDATE loyverse_product_links SET product_id = 706 WHERE business_id = 1 AND product_id IN (1250, 1253, 1256, 1259, 1262, 1265, 1268, 1271, 1274);
 
--- 1c. Mover esos 8 duplicados a Bebida (55) y desactivarlos (baja lógica)
+-- 1c. Mover esos 9 duplicados a Bebida (55) y desactivarlos (baja lógica)
 UPDATE products
    SET category_id = 55,
        is_active = 0,
@@ -75,7 +88,7 @@ UPDATE products
        show_in_salon = 0,
        is_available = 0
  WHERE business_id = 1
-   AND id IN (1250, 1253, 1256, 1259, 1262, 1265, 1268, 1271);
+   AND id IN (1250, 1253, 1256, 1259, 1262, 1265, 1268, 1271, 1274);
 
 -- 1d. Desactivar la categoría duplicada "Bebidas" (131); queda solo "Bebida" (55)
 UPDATE categories
@@ -228,7 +241,7 @@ SET oi.product_id = CASE
     WHEN LOWER(oi.product_name) LIKE 'napolitana%' THEN 646
     WHEN LOWER(oi.product_name) LIKE 'torta vasca%' OR LOWER(oi.product_name) LIKE 'tarta vasca%' THEN 688
     WHEN LOWER(oi.product_name) LIKE 'tiramis%'    THEN 694
-    WHEN LOWER(oi.product_name) LIKE 'cerveza%'    THEN 706
+    WHEN LOWER(oi.product_name) LIKE 'cerveza%' OR LOWER(oi.product_name) LIKE 'stella%' THEN 706
     ELSE oi.product_id
 END
 WHERE oi.product_id IS NULL;
